@@ -1,0 +1,17 @@
+# LightTranscribe - Agent Guide
+
+Native Windows program (C++17, Win32) that turns links and files into transcripts. Priorities: correct result, light, simple.
+
+- `src\core\` - no Windows calls, tested in `src\tests\tests.cpp`. `text.*`: links, names, SRT, paragraphs, Markdown, JSON, errors of yt-dlp. `resample.*`: any rate to 16 kHz.
+- `src\core\ogg.*` - pages of Ogg and header of Opus, the same as in LightConvert.
+- `src\platform\` - files, processes (job object, only two handles inherited), downloads (resume, SHA-256), sound (Media Foundation, no FFmpeg).
+- `src\job.*` - pinned tools, one video (`transcribe`) and batches (`transcribe_all`). Used by the window and by `--auto`.
+- `src\ui\window.cpp` - the window. The work runs in one thread and only posts messages.
+
+Rules:
+- `scripts\build.bat` must end in `BUILD_OK`. The limit is 500 KB.
+- A new version of a tool changes its URL, SHA-256 and folder name together.
+- What comes from a link goes to yt-dlp only after `--`, and only if `is_web_url` accepts it.
+- whisper-cli gets relative names without accents: the user folder may have them.
+- The format of `transcripts.jsonl` is an interface: add fields, do not rename them. `transcribe_all` looks for `,"source":` in it.
+- Never commit, push, tag or publish unless the user asks.

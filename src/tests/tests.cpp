@@ -1,0 +1,164 @@
+#include "core/ogg.h"
+#include "core/resample.h"
+#include "core/text.h"
+
+#include <cmath>
+#include <cstdio>
+
+static int failed = 0, total = 0;
+#define CHECK(x) do { ++total; if (!(x)) { ++failed; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
+
+static double level(const std::vector<float>& v)
+{
+    double s = 0;
+    size_t a = v.size() / 4, b = v.size() * 3 / 4;
+    for (size_t i = a; i < b; ++i)
+        s += double(v[i]) * v[i];
+    return std::sqrt(s / double(b - a));
+}
+
+static std::vector<float> tone(int rate, double hz, size_t chunk)
+{
+    std::vector<float> in, out;
+    for (int i = 0; i < rate * 2; ++i)
+        in.push_back(float(std::sin(2 * 3.14159265358979 * hz * i / rate)));
+    Resampler r;
+    CHECK(r.init(rate));
+    for (size_t i = 0; i < in.size(); i += chunk)
+        r.push(&in[i], in.size() - i < chunk ? in.size() - i : chunk, out);
+    r.finish(out);
+    return out;
+}
+
+int main()
+{
+    CHECK(is_web_url("https://www.youtube.com/watch?v=abc&list=x"));
+    CHECK(is_web_url("HTTP://a.b/c"));
+    CHECK(!is_web_url("--exec=calc"));
+    CHECK(!is_web_url("file:///C:/x"));
+    CHECK(!is_web_url("https://"));
+    CHECK(!is_web_url("https:///x"));
+    CHECK(!is_web_url("https://a.b/ --exec"));
+    CHECK(!is_web_url("https://a.b/\"x"));
+    CHECK(!is_web_url(""));
+
+    auto jobs = split_jobs(" https://a.b/1 \r\n\r\nhttps://a.b/1\n\"C:\\x y.mp4\"");
+    CHECK(jobs.size() == 2 && jobs[1] == "C:\\x y.mp4");
+    CHECK(split_jobs(" \n ").empty());
+
+    CHECK(safe_file_name("a/b: \"c\"?") == "a b c");
+    CHECK(safe_file_name("..\\..\\x") == ".. .. x");
+    CHECK(safe_file_name(" ... ") == "video");
+    CHECK(safe_file_name("CON") == "_CON");
+    CHECK(safe_file_name("nul.txt") == "_nul.txt");
+    CHECK(safe_file_name("COM1") == "_COM1");
+    CHECK(safe_file_name("Común") == "Común");
+    std::string eñes;
+    for (int i = 0; i < 100; ++i) eñes += "ñ";
+    CHECK(safe_file_name("x" + eñes).size() == 119); // never half a character
+
+    std::string s;
+    CHECK(json_unquote("\"a\\u00f1 \\ud83d\\ude00 \\\"q\\\"\"", s) && s == "añ 😀 \"q\"");
+    CHECK(json_unquote("\"\\ud83d\"", s) && s == "\xEF\xBF\xBD");
+    CHECK(!json_unquote("null", s));
+    CHECK(!json_unquote("\"\\u12\"", s));
+    CHECK(!json_unquote("\"abc\\\"", s));
+    CHECK(json_unquote(json_quote("a\"\\\n\x01ñ"), s) && s == "a\"\\\n\x01ñ");
+
+    CHECK(find_percent("LTP   4.5%") == 4);
+    CHECK(find_percent("progress = 100%") == 100);
+    CHECK(find_percent("N/A%") == -1);
+    CHECK(find_percent("none") == -1);
+
+    auto seg = parse_srt("1\r\n00:00:00,000 --> 00:00:01,500\r\n Hola.\r\n\r\n2\n00:00:05,000 --> 01:00:06,000\n Chao\n\n");
+    CHECK(seg.size() == 2 && seg[0].end_ms == 1500 && seg[1].end_ms == 3606000);
+    CHECK(plain_text(to_paragraphs(seg)) == "Hola.\n\nChao" && to_paragraphs(seg)[1].start_ms == 5000);
+    CHECK(parse_srt("").empty() && parse_srt("x --> y\nz").empty());
+    CHECK(plain_text(to_paragraphs({ { 0, 1, " a" }, { 9000, 9001, " b" } })) == "a b"); // a pause inside a sentence
+    CHECK(to_paragraphs({}).empty());
+    CHECK(longest_repeat({ { 0, 1, " a" }, { 1, 2, "a" }, { 2, 3, "a " }, { 3, 4, "b" } }) == 3);
+
+    Transcript t;
+    t.title = "Una \"cita\"";
+    t.source = "https://a.b/1";
+    t.date = iso_date("20261225");
+    t.language = "es";
+    t.model = "m";
+    t.seconds = 65.4;
+    t.segments = { { 0, 1500, " Hola." }, { 5000, 6050, " Chao" } };
+    CHECK(to_markdown(t) == "---\ntitle: \"Una \\\"cita\\\"\"\nsource: \"https://a.b/1\"\ndate: 2026-12-25\n"
+                            "duration: \"0:01:05\"\nlanguage: \"es\"\nmodel: \"m\"\n---\n\n[0:00:00] Hola.\n\n[0:00:05] Chao\n");
+    CHECK(to_json_line(t) == "{\"title\":\"Una \\\"cita\\\"\",\"source\":\"https://a.b/1\",\"author\":\"\",\"date\":\"2026-12-25\","
+                             "\"seconds\":65,\"language\":\"es\",\"model\":\"m\",\"text\":\"Hola.\\n\\nChao\",\"segments\":["
+                             "{\"start\":0.000,\"end\":1.500,\"text\":\"Hola.\"},{\"start\":5.000,\"end\":6.050,\"text\":\"Chao\"}]}\n");
+    CHECK(iso_date("NA").empty() && clock_text(3661000) == "1:01:01");
+    CHECK(is_collection_url("https://www.youtube.com/@canal/videos") && is_collection_url("https://youtube.com/playlist?list=PL1"));
+    CHECK(!is_collection_url("https://www.youtube.com/watch?v=a&list=PL1") && !is_collection_url("https://evil.com/@x"));
+    CHECK(is_media_name("a.b.MP4") && !is_media_name("a.txt") && !is_media_name("mp4"));
+    CHECK(find_language("x: auto-detected language: es (p = 0.99)") == "es" && find_language("").empty());
+
+    CHECK(classify_fetch_error("Sign in to confirm you're not a bot. Use --cookies") == FetchError::NeedsSession);
+    CHECK(classify_fetch_error("[Instagram] x: login required") == FetchError::NeedsSession);
+    CHECK(classify_fetch_error("Unsupported URL: https://a") == FetchError::Unsupported);
+    CHECK(classify_fetch_error("Video unavailable") == FetchError::Unavailable);
+    CHECK(classify_fetch_error("[Errno 11001] getaddrinfo failed") == FetchError::Network);
+    CHECK(classify_fetch_error("Could not copy Chrome cookie database") == FetchError::CookiesLocked);
+    CHECK(classify_fetch_error("odd") == FetchError::Other);
+
+    const std::string h(64, 'A');
+    CHECK(find_sha256(h + "  yt-dlp.exe.zip\n" + h + "  yt-dlp.exe\n", "yt-dlp.exe") == std::string(64, 'a'));
+    CHECK(find_sha256(h + "  other\n", "yt-dlp.exe").empty());
+    CHECK(find_sha256(std::string(64, 'z') + "  yt-dlp.exe", "yt-dlp.exe").empty());
+
+    std::vector<Segment> endless(100, Segment{ 0, 1, " sin puntuar nada de nada" });
+    CHECK(to_paragraphs(endless).size() == 2);
+
+    // Two pages: a packet that goes from one to the other, and a short one.
+    auto page = [](int flags, long long granule, std::vector<uint8_t> lacing, size_t body) {
+        std::string p = "OggS";
+        p.push_back(0);
+        p.push_back(char(flags));
+        for (int i = 0; i < 8; ++i)
+            p.push_back(char(granule >> (8 * i)));
+        p.append(12, '\0');
+        p.push_back(char(lacing.size()));
+        p.append(reinterpret_cast<const char*>(lacing.data()), lacing.size());
+        return p + std::string(body, 'x');
+    };
+    const std::string two = page(2, -1, { 255 }, 255) + page(5, 960, { 10, 3 }, 13);
+    const uint8_t* raw = reinterpret_cast<const uint8_t*>(two.data());
+    OggReader ogg(raw, two.size());
+    OggPacket pk;
+    CHECK(ogg.next(&pk) && pk.data.size() == 265 && pk.granule == -1);
+    CHECK(ogg.next(&pk) && pk.data.size() == 3 && pk.granule == 960 && pk.last && !ogg.next(&pk));
+    unsigned seed = 1;
+    for (int k = 0; k < 20000; ++k) { // damaged files: the sanitizers look
+        std::string bad = two.substr(0, (seed = seed * 1103515245 + 12345) / 65536 % (two.size() + 1));
+        for (int j = 0; j < 4 && !bad.empty(); ++j) {
+            seed = seed * 1103515245 + 12345;
+            bad[seed / 65536 % bad.size()] = char(seed >> 8);
+        }
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(bad.data());
+        OggReader o(d, bad.size());
+        OpusHeader head;
+        while (o.next(&pk)) {
+            parse_opus_header(pk.data.data(), pk.data.size(), &head);
+            opus_packet_samples(pk.data.data(), pk.data.size());
+        }
+        o.last_granule();
+    }
+
+    for (int rate : { 8000, 16000, 22050, 24000, 44100, 48000, 96000 }) {
+        auto v = tone(rate, 1000, 1024);
+        CHECK(v.size() == 32000);
+        CHECK(std::fabs(level(v) - 0.70710678) < 0.002);
+        CHECK(tone(rate, 1000, 7) == v); // the size of the pieces changes nothing
+    }
+    CHECK(level(tone(48000, 10000, 4096)) < 0.001); // no aliasing
+    Resampler r;
+    CHECK(!r.init(0));
+    printf("%d checks, %d failed\n", total, failed);
+    if (!failed)
+        puts("TEST_OK");
+    return failed != 0;
+}

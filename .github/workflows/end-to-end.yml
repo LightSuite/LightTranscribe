@@ -1,0 +1,24 @@
+name: End to end
+
+# Downloads 584 MB of tools on a clean Windows without a graphics card and transcribes a known text. By hand and before a release.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  transcribe:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        shell: cmd
+        run: scripts\build.bat
+      - name: Download the tools and transcribe
+        shell: pwsh
+        run: scripts\end-to-end.ps1

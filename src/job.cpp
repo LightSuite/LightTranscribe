@@ -1,0 +1,494 @@
+#include "job.h"
+
+namespace {
+// Everything that is fixed is pinned by SHA-256. yt-dlp is not: sites change and only the latest one works, so
+// it is checked against the list of its own release.
+struct Tool {
+    const wchar_t* name;
+    const wchar_t* url;
+    const char* sha256;
+    int megabytes;
+};
+const Tool kCuda = { L"whisper.cpp (NVIDIA)",
+                     L"https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip",
+                     "34f872ce724ca1ff0a4afca481853e5ee74250f8cb22153e499f953562846039", 736 };
+const Tool kCpu = { L"whisper.cpp",
+                    L"https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+                    "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b", 9 };
+const Tool kModel = { L"Whisper large-v3-turbo",
+                      L"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+                      "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", 574 };
+const Tool kVad = { L"Silero VAD", L"https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+                    "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987", 1 };
+const Tool kDeno = { L"Deno", L"https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip",
+                     "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d", 44 };
+const wchar_t* const kYtDlp = L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const wchar_t* const kYtDlpSums = L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
+
+std::wstring tools() { return data_dir() + L"\\tools"; }
+
+bool nvidia()
+{
+    wchar_t s[MAX_PATH];
+    const UINT n = GetSystemDirectoryW(s, MAX_PATH);
+    return n && n < MAX_PATH && file_exists(std::wstring(s) + L"\\nvcuda.dll");
+}
+bool use_cuda(const Options& o) { return !o.cpu && nvidia(); }
+std::wstring engine_dir(bool cuda) { return tools() + (cuda ? L"\\whisper-b5907-cuda" : L"\\whisper-b5907-cpu"); }
+std::wstring engine_exe(bool cuda)
+{
+    for (const wchar_t* sub : { L"\\Release\\whisper-cli.exe", L"\\whisper-cli.exe" })
+        if (file_exists(engine_dir(cuda) + sub))
+            return engine_dir(cuda) + sub;
+    return std::wstring();
+}
+std::wstring model_path() { return tools() + L"\\ggml-large-v3-turbo-q5_0.bin"; }
+std::wstring vad_path() { return tools() + L"\\ggml-silero-v6.2.0.bin"; }
+std::wstring ytdlp_path() { return tools() + L"\\yt-dlp.exe"; }
+std::wstring deno_path()
+{
+    const std::wstring own = tools() + L"\\deno\\deno.exe";
+    return file_exists(own) ? own : find_in_path(L"deno.exe");
+}
+
+// The package for NVIDIA also works on the processor: nothing else is downloaded if it is already here.
+bool cuda_package(const Options& o) { return use_cuda(o) || (engine_exe(false).empty() && !engine_exe(true).empty()); }
+
+bool get(const Tool& t, const std::wstring& dest, const std::atomic<bool>& cancel, const Status& status, std::wstring& error)
+{
+    const std::wstring what = std::wstring(tr(L"Descargando ", L"Downloading ")) + t.name;
+    status(what, 0);
+    if (download(t.url, dest, t.sha256, cancel, [&](int p) { status(what, p); }, error))
+        return true;
+    error = std::wstring(t.name) + L": " + error;
+    return false;
+}
+
+bool get_zip(const Tool& t, const std::wstring& dir, const std::atomic<bool>& cancel, const Status& status, std::wstring& error)
+{
+    const std::wstring zip = dir + L".zip", fresh = dir + L".new";
+    if (!get(t, zip, cancel, status, error))
+        return false;
+    status(std::wstring(tr(L"Descomprimiendo ", L"Extracting ")) + t.name, -1);
+    remove_tree(fresh);
+    remove_tree(dir);
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    bool ok = make_dirs(fresh);
+    if (ok) {
+        const RunResult r = run(std::wstring(sys) + L"\\tar.exe", { L"-xf", zip, L"-C", fresh }, tools(), cancel, nullptr);
+        ok = r.started && r.code == 0 && MoveFileExW(fresh.c_str(), dir.c_str(), 0);
+    }
+    DeleteFileW(zip.c_str());
+    if (!ok) {
+        remove_tree(fresh);
+        error = std::wstring(t.name) + tr(L": no se pudo descomprimir.", L": could not be extracted.");
+    }
+    return ok;
+}
+
+bool get_ytdlp(const std::atomic<bool>& cancel, const Status& status, std::wstring& error)
+{
+    const std::wstring what = tr(L"Descargando yt-dlp", L"Downloading yt-dlp");
+    status(what, 0);
+    std::string sums;
+    if (!download_text(kYtDlpSums, sums, cancel, error))
+        return false;
+    const std::string hash = find_sha256(sums, "yt-dlp.exe");
+    if (hash.empty()) {
+        error = tr(L"yt-dlp: no se encontró su SHA-256.", L"yt-dlp: its SHA-256 was not found.");
+        return false;
+    }
+    return download(kYtDlp, ytdlp_path(), hash, cancel, [&](int p) { status(what, p); }, error);
+}
+
+struct WorkDir {
+    std::wstring path;
+    WorkDir()
+    {
+        static std::atomic<int> count{ 0 };
+        path = data_dir() + L"\\work\\" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++count);
+        remove_tree(path);
+        make_dirs(path);
+    }
+    ~WorkDir() { remove_tree(path); }
+};
+
+// What a copy of the program left when it was closed by force: its number is the start of the name.
+void clean_old_work()
+{
+    const std::wstring root = data_dir() + L"\\work";
+    for (const std::wstring& d : list_dirs(root)) {
+        const DWORD pid = wcstoul(d.c_str(), nullptr, 10);
+        HANDLE p = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+        const bool alive = p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+        if (p)
+            CloseHandle(p);
+        if (!alive)
+            remove_tree(root + L"\\" + d);
+    }
+}
+
+void save_log(const std::string& text)
+{
+    const std::wstring p = data_dir() + L"\\last-error.log";
+    DeleteFileW(p.c_str());
+    write_new_file(p, text);
+}
+
+std::string last_error_line(const std::string& out)
+{
+    const size_t at = out.rfind("ERROR:");
+    if (at == std::string::npos)
+        return std::string();
+    return trim(out.substr(at + 6, out.find('\n', at) - at - 6));
+}
+
+std::wstring explain(const std::string& line)
+{
+    std::wstring s;
+    switch (classify_fetch_error(line)) {
+    case FetchError::NeedsSession:
+        s = tr(L"El sitio pide iniciar sesión. Entra a tu cuenta en Firefox y elige Sesión: Firefox, o usa un cookies.txt.",
+               L"The site asks for a login. Sign in with Firefox and choose Session: Firefox, or use a cookies.txt.");
+        break;
+    case FetchError::CookiesLocked:
+        s = tr(L"No se pudieron leer las cookies del navegador.", L"The cookies of the browser could not be read.");
+        break;
+    case FetchError::Unsupported: s = tr(L"No se encontró un video en ese enlace.", L"No video was found in that link."); break;
+    case FetchError::Unavailable: s = tr(L"El video ya no está disponible.", L"The video is not available."); break;
+    case FetchError::Network: s = tr(L"No se pudo conectar con el sitio.", L"Could not connect to the site."); break;
+    default: s = tr(L"No se pudo descargar el video.", L"The video could not be downloaded.");
+    }
+    return line.empty() ? s : s + L"\n" + wide(line.substr(0, 400));
+}
+
+bool fetch(const std::string& url, const Options& o, const std::wstring& work, std::wstring& file, Result& res,
+           const std::atomic<bool>& cancel, const Status& status)
+{
+    std::vector<std::wstring> a = {
+        L"--ignore-config", L"--no-plugin-dirs", L"--no-playlist", L"-I", L"1", L"--no-simulate", L"--progress", L"--newline",
+        L"--color", L"never", L"--encoding", L"utf-8", L"--socket-timeout", L"30", L"--no-mtime", L"--no-cache-dir",
+        // Sound that Windows opens by itself; the whole video only if there is nothing else.
+        L"-f", L"ba[ext=m4a]/ba[acodec^=mp4a]/ba/b[ext=mp4]/b",
+        L"--match-filters", L"!is_live & !is_upcoming",
+        L"--progress-template", L"download:LTP %(progress._percent_str)s",
+        L"--print", L"before_dl:LTT %(title)j", L"--print", L"before_dl:LTN %(playlist_count)s",
+        L"--print", L"before_dl:LTA %(uploader)j", L"--print", L"before_dl:LTD %(upload_date)s",
+        L"-P", work, L"-o", L"media.%(ext)s" };
+    const std::wstring deno = deno_path();
+    if (!deno.empty())
+        a.insert(a.end(), { L"--js-runtimes", L"deno:" + deno });
+    if (o.session == Session::Firefox)
+        a.insert(a.end(), { L"--cookies-from-browser", L"firefox" });
+    if (o.session == Session::File) {
+        // yt-dlp writes the cookies back when it ends: give it a copy.
+        const std::wstring copy = work + L"\\session.txt";
+        if (!CopyFileW(o.cookies.c_str(), copy.c_str(), TRUE)) {
+            res.error = tr(L"No se pudo leer el archivo de cookies.", L"The cookies file could not be read.");
+            return false;
+        }
+        a.insert(a.end(), { L"--cookies", copy });
+    }
+    a.insert(a.end(), { L"--", wide(url) }); // nothing after "--" is an option
+
+    std::string log;
+    for (int attempt = 0; attempt < 2 && !cancel; ++attempt) {
+        const std::wstring what = tr(L"Descargando el audio", L"Downloading the audio");
+        status(what, -1);
+        const RunResult r = run(ytdlp_path(), a, work, cancel, [&](const std::string& l) {
+            if (l.compare(0, 4, "LTP ") == 0) {
+                status(what, find_percent(l));
+            } else if (l.compare(0, 4, "LTT ") == 0) {
+                json_unquote(l.substr(4), res.data.title);
+            } else if (l.compare(0, 4, "LTA ") == 0) {
+                json_unquote(l.substr(4), res.data.author);
+            } else if (l.compare(0, 4, "LTD ") == 0) {
+                res.data.date = iso_date(l.substr(4));
+            } else if (l.compare(0, 4, "LTN ") == 0 && atoi(l.c_str() + 4) > 1) {
+                res.warning = tr(L"El enlace tiene varios videos: se transcribió solo el primero.",
+                                 L"The link has several videos: only the first one was transcribed.");
+            }
+        });
+        if (cancel)
+            break;
+        log = r.output;
+        if (r.started && r.code == 0) {
+            for (const std::wstring& f : list_files(work))
+                if (f.compare(0, 6, L"media.") == 0 && f.find(L".part") == std::wstring::npos)
+                    file = work + L"\\" + f;
+            if (!file.empty())
+                return true;
+            res.error = tr(L"No hay nada que descargar: puede ser una transmisión en vivo o un estreno futuro.",
+                           L"There is nothing to download: it may be a live stream or a future premiere.");
+            save_log(log);
+            return false;
+        }
+        const std::string line = last_error_line(log);
+        res.error = r.started ? explain(line) : tr(L"No se pudo iniciar yt-dlp.", L"yt-dlp could not be started.");
+        const FetchError e = classify_fetch_error(line);
+        res.needs_session = e == FetchError::NeedsSession;
+        // Sites change often, and a new yt-dlp is the usual cure. At most once a day.
+        std::wstring ignored;
+        if (attempt || e == FetchError::Network || e == FetchError::Unavailable || e == FetchError::CookiesLocked || file_age_hours(ytdlp_path()) < 24 ||
+            !get_ytdlp(cancel, status, ignored))
+            break;
+    }
+    if (cancel)
+        res.error = tr(L"Cancelado.", L"Cancelled.");
+    else
+        save_log(log);
+    return false;
+}
+
+bool save(const std::wstring& dir, const std::string& srt, Result& res)
+{
+    if (!make_dirs(dir))
+        return false;
+    const std::string name = safe_file_name(res.data.title);
+    for (int i = 1; i < 1000; ++i) {
+        const std::wstring base = dir + L"\\" + wide(name) + (i > 1 ? L" (" + std::to_wstring(i) + L")" : L"");
+        if (file_exists(base + L".md") || file_exists(base + L".srt"))
+            continue;
+        res.md = base + L".md";
+        res.srt = base + L".srt";
+        return write_new_file(res.md, to_markdown(res.data)) && write_new_file(res.srt, srt) &&
+               append_file(dir + L"\\transcripts.jsonl", to_json_line(res.data));
+    }
+    return false;
+}
+std::wstring out_dir(const Options& o) { return o.out_dir.empty() ? documents_dir() : o.out_dir; }
+
+bool expand(const std::string& input, const Options& o, std::vector<std::string>& out, const std::atomic<bool>& cancel,
+            const Status& status, std::wstring& error)
+{
+    if (is_collection_url(input)) {
+        status(tr(L"Leyendo la lista de videos", L"Reading the list of videos"), -1);
+        std::vector<std::wstring> a = { L"--ignore-config", L"--no-plugin-dirs", L"--flat-playlist", L"--color", L"never",
+                                        L"--no-cache-dir", L"--socket-timeout", L"30", L"--print", L"LTU %(url)j" };
+        if (o.session == Session::Firefox)
+            a.insert(a.end(), { L"--cookies-from-browser", L"firefox" });
+        a.insert(a.end(), { L"--", wide(input) });
+        const size_t before = out.size();
+        const RunResult r = run(ytdlp_path(), a, data_dir(), cancel, [&](const std::string& l) {
+            std::string u;
+            if (l.compare(0, 4, "LTU ") == 0 && json_unquote(l.substr(4), u) && is_web_url(u) && !is_collection_url(u))
+                out.push_back(u);
+        });
+        if (out.size() == before) {
+            error = explain(last_error_line(r.output));
+            save_log(r.output);
+        }
+        return out.size() > before;
+    }
+    if (!is_web_url(input) && dir_exists(wide(input))) {
+        std::string dir = utf8(full_path(wide(input)));
+        while (dir.size() > 3 && (dir.back() == '\\' || dir.back() == '/'))
+            dir.pop_back();
+        const size_t before = out.size();
+        for (const std::wstring& f : list_files(wide(dir)))
+            if (is_media_name(utf8(f)))
+                out.push_back(dir + "\\" + utf8(f));
+        if (out.size() == before)
+            error = tr(L"No hay videos ni audios en esa carpeta.", L"There are no videos or sounds in that folder.");
+        return out.size() > before;
+    }
+    // The whole path: it is what tells later that a file is already done.
+    out.push_back(is_web_url(input) || !file_exists(wide(input)) ? input : utf8(full_path(wide(input))));
+    return true;
+}
+} // namespace
+
+bool any_web(const std::vector<std::string>& inputs)
+{
+    for (const std::string& i : inputs)
+        if (is_web_url(i))
+            return true;
+    return false;
+}
+
+Missing missing_tools(const Options& o, bool web)
+{
+    Missing m;
+    auto add = [&](const wchar_t* name, int mb) {
+        m.names += (m.names.empty() ? L"" : L", ") + std::wstring(name);
+        m.megabytes += mb;
+    };
+    const Tool& engine = cuda_package(o) ? kCuda : kCpu;
+    if (engine_exe(cuda_package(o)).empty())
+        add(engine.name, engine.megabytes);
+    if (o.model.empty() && !file_exists(model_path()))
+        add(kModel.name, kModel.megabytes);
+    if (!file_exists(vad_path()))
+        add(kVad.name, kVad.megabytes);
+    if (web && !file_exists(ytdlp_path()))
+        add(L"yt-dlp", 24);
+    if (web && deno_path().empty())
+        add(kDeno.name, kDeno.megabytes);
+    return m;
+}
+
+bool install_tools(const Options& o, bool web, const std::atomic<bool>& cancel, const Status& status, std::wstring& error)
+{
+    if (!make_dirs(tools())) {
+        error = tr(L"No se puede escribir en la carpeta de la aplicación.", L"Cannot write in the folder of the program.");
+        return false;
+    }
+    const bool cuda = cuda_package(o);
+    return (!web || file_exists(ytdlp_path()) || get_ytdlp(cancel, status, error)) &&
+           (!web || !deno_path().empty() || get_zip(kDeno, tools() + L"\\deno", cancel, status, error)) &&
+           (file_exists(vad_path()) || get(kVad, vad_path(), cancel, status, error)) &&
+           (!o.model.empty() || file_exists(model_path()) || get(kModel, model_path(), cancel, status, error)) &&
+           (!engine_exe(cuda).empty() || get_zip(cuda ? kCuda : kCpu, engine_dir(cuda), cancel, status, error));
+}
+
+Result transcribe(const std::string& input, const Options& o, const std::atomic<bool>& cancel, const Status& status)
+{
+    Result res;
+    res.input = res.data.source = input;
+    const ULONGLONG begin = GetTickCount64();
+    WorkDir work;
+    std::wstring media;
+    const bool web = is_web_url(input);
+    if (web) {
+        if (!fetch(input, o, work.path, media, res, cancel, status))
+            return res;
+    } else {
+        media = wide(input);
+        if (!file_exists(media)) {
+            res.error = tr(L"No es un enlace http(s) ni un archivo que exista.", L"It is not an http(s) link or a file that exists.");
+            return res;
+        }
+        const size_t slash = media.find_last_of(L"\\/");
+        const std::wstring name = slash == std::wstring::npos ? media : media.substr(slash + 1);
+        res.data.title = utf8(name.substr(0, name.rfind(L'.')));
+    }
+
+    const std::wstring preparing = tr(L"Preparando el audio", L"Preparing the audio");
+    status(preparing, 0);
+    const bool vorbis = ogg_kind(media) == OggKind::Vorbis; // whisper reads it by itself, and Windows does not
+    if (vorbis ? !CopyFileW(media.c_str(), (work.path + L"\\audio.ogg").c_str(), FALSE)
+               : !decode_to_wav(media, work.path + L"\\audio.wav", res.data.seconds, cancel,
+                                [&](int p) { status(preparing, p); }, res.error)) {
+        if (res.error.empty())
+            res.error = tr(L"No se pudo leer el archivo.", L"The file could not be read.");
+        return res;
+    }
+
+    // whisper reads its arguments in the code page of the system: only names without accents, from the work folder.
+    std::vector<std::wstring> a = { L"-m", L"..\\..\\tools\\ggml-large-v3-turbo-q5_0.bin", L"-f", vorbis ? L"audio.ogg" : L"audio.wav",
+                                    L"-l", wide(o.language), L"-osrt", L"-of", L"out", L"-pp",
+                                    L"--vad", L"-vm", L"..\\..\\tools\\ggml-silero-v6.2.0.bin" };
+    if (!o.model.empty())
+        a[1] = o.model;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const DWORD threads = si.dwNumberOfProcessors / 2;
+    a.insert(a.end(), { L"-t", std::to_wstring(threads < 1 ? 1 : threads > 12 ? 12 : threads) });
+
+    const std::wstring srt_path = work.path + L"\\out.srt";
+    const std::wstring exe = engine_exe(cuda_package(o));
+    const bool cuda = use_cuda(o);
+    if (!cuda)
+        a.push_back(L"-ng");
+    RunResult r;
+    std::string language_line;
+    for (int attempt = 0; attempt < 2 && !cancel; ++attempt) {
+        res.gpu = false;
+        const std::wstring what = cuda && !attempt ? tr(L"Transcribiendo (GPU)", L"Transcribing (GPU)")
+                                          : tr(L"Transcribiendo (CPU, más lento)", L"Transcribing (CPU, slower)");
+        status(what, 0);
+        if (attempt)
+            a.push_back(L"-ng");
+        DeleteFileW(srt_path.c_str());
+        r = run(exe, a, work.path, cancel, [&](const std::string& l) {
+            if (l.find("progress =") != std::string::npos)
+                status(what, find_percent(l));
+            else if (l.find("auto-detected language") != std::string::npos)
+                language_line = l; // the start of a long output is not kept
+            else if (l.find("using CUDA") != std::string::npos)
+                res.gpu = true;
+        });
+        if ((r.started && r.code == 0 && file_exists(srt_path)) || !cuda)
+            break;
+        if (!attempt)
+            res.warning = tr(L"La GPU falló (puede faltar memoria de video): se usó la CPU.",
+                             L"The GPU failed (it may lack video memory): the CPU was used.");
+    }
+    if (cancel) {
+        res.error = tr(L"Cancelado.", L"Cancelled.");
+        return res;
+    }
+    std::string srt;
+    if (!r.started || r.code != 0 || !read_file(srt_path, srt)) {
+        save_log(r.output);
+        res.error = tr(L"Whisper no pudo terminar. Detalle en ", L"Whisper could not finish. Details in ") + data_dir() + L"\\last-error.log";
+        return res;
+    }
+    res.data.segments = parse_srt(srt);
+    if (vorbis && !res.data.segments.empty())
+        res.data.seconds = double(res.data.segments.back().end_ms) / 1000;
+    res.text = plain_text(to_paragraphs(res.data.segments));
+    if (res.text.empty()) {
+        res.error = tr(L"No se encontró voz en el audio.", L"No speech was found in the audio.");
+        return res;
+    }
+    res.data.language = o.language == "auto" ? find_language(language_line) : o.language;
+    const std::string model = utf8(o.model.empty() ? model_path() : o.model);
+    res.data.model = model.substr(model.find_last_of("\\/") + 1);
+    if (longest_repeat(res.data.segments) >= 4)
+        res.warning += (res.warning.empty() ? L"" : L" ") +
+                       std::wstring(tr(L"Hay frases repetidas muchas veces: revisa esa parte, puede ser un error del modelo.",
+                                       L"Some sentences repeat many times: check that part, it may be a mistake of the model."));
+    if (res.data.title.empty())
+        res.data.title = "video";
+    if (!save(out_dir(o), srt, res)) {
+        res.error = tr(L"No se pudo guardar el resultado en la carpeta de salida.", L"The result could not be saved in the output folder.");
+        return res;
+    }
+    res.work_seconds = double(GetTickCount64() - begin) / 1000;
+    res.ok = true;
+    return res;
+}
+
+bool transcribe_all(const std::vector<std::string>& inputs, const Options& o, const std::atomic<bool>& cancel,
+                    const Batch& batch, std::wstring& error)
+{
+    std::vector<std::string> list;
+    clean_old_work();
+    for (const std::string& i : inputs)
+        if (!cancel && !expand(i, o, list, cancel, batch.status, error) && inputs.size() == 1)
+            return false;
+    if (cancel || list.empty() || !batch.items(list))
+        return false;
+    std::string done;
+    if (list.size() > 1)
+        read_file(out_dir(o) + L"\\transcripts.jsonl", done);
+    int refused = 0;
+    bool visited = false;
+    for (size_t i = 0; i < list.size() && !cancel; ++i) {
+        batch.begin(i);
+        Result r;
+        if (done.find(",\"source\":" + json_quote(list[i]) + ",") != std::string::npos) {
+            r.ok = r.skipped = true;
+            r.input = r.data.source = r.data.title = list[i];
+        } else {
+            const bool web = is_web_url(list[i]);
+            if (web && visited) { // sites block who asks for many videos in a row
+                batch.status(tr(L"Pausa para que el sitio no bloquee", L"Pause so that the site does not block"), -1);
+                for (ULONGLONG end = GetTickCount64() + 5000 + GetTickCount64() % 5000; GetTickCount64() < end && !cancel;)
+                    Sleep(50);
+            }
+            visited = visited || web;
+            r = transcribe(list[i], o, cancel, batch.status);
+        }
+        batch.end(i, r);
+        refused = r.needs_session ? refused + 1 : r.skipped ? refused : 0;
+        if (refused == 3) { // going on would only make the site block for longer
+            error = tr(L"El sitio rechazó 3 videos seguidos: se detuvo el lote. Lo hecho no se repite al volver a empezar.",
+                       L"The site refused 3 videos in a row: the batch stopped. What is done is not repeated next time.");
+            return false;
+        }
+    }
+    return true;
+}
