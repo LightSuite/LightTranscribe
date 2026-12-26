@@ -93,12 +93,13 @@ int automatic(const std::vector<std::wstring>& args)
         print(STD_ERROR_HANDLE, utf8(error) + "\n");
         return 3;
     }
-    size_t failed = 0;
+    size_t total = 0, ended = 0, failed = 0;
     Batch b;
     b.status = status;
-    b.items = [](const std::vector<std::string>&) { return true; };
+    b.items = [&](const std::vector<std::string>& l) { total = l.size(); return true; };
     b.begin = [&](size_t) { last.clear(); };
     b.end = [&](size_t, const Result& r) {
+        ++ended;
         failed += !r.ok;
         char num[96];
         snprintf(num, sizeof num, ",\"audio_seconds\":%.1f,\"work_seconds\":%.1f", r.data.seconds, r.work_seconds);
@@ -111,6 +112,9 @@ int automatic(const std::vector<std::wstring>& args)
     const bool ok = transcribe_all(jobs, o, g_cancel, b, error);
     if (!error.empty())
         print(STD_ERROR_HANDLE, utf8(error) + "\n");
+    if (total > 1 && (failed || ended < total))
+        print(STD_ERROR_HANDLE, std::to_string(ended - failed) + " done, " + std::to_string(failed) + " failed, " + std::to_string(total - ended) +
+                                    " not started. Run it again to process only what is missing.\n");
     return ok && !failed && error.empty() && !g_cancel ? 0 : 1;
 }
 } // namespace

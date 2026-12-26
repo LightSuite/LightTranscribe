@@ -40,7 +40,7 @@ Result transcribe(const std::string& input, const Options& o, const std::atomic<
 struct Batch {
     std::function<bool(const std::vector<std::string>&)> items; // the final list. False: do not start
     std::function<void(size_t)> begin;
-    std::function<void(size_t, const Result&)> end;
+    std::function<void(size_t, const Result&)> end; // as soon as it is saved: files go in groups, so not always in order
     Status status;
 };
 // Links, files, folders, lists and channels. One that fails does not stop the others, and in a list the ones

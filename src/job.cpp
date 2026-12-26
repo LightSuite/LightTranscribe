@@ -76,7 +76,9 @@ bool get_zip(const Tool& t, const std::wstring& dir, const std::atomic<bool>& ca
     GetSystemDirectoryW(sys, MAX_PATH);
     bool ok = make_dirs(fresh);
     if (ok) {
-        const RunResult r = run(std::wstring(sys) + L"\\tar.exe", { L"-xf", zip, L"-C", fresh }, tools(), cancel, nullptr);
+        // tar reads its arguments in the code page of the system: names from the tools folder, without the one of the user.
+        const std::wstring name = dir.substr(tools().size() + 1);
+        const RunResult r = run(std::wstring(sys) + L"\\tar.exe", { L"-xf", name + L".zip", L"-C", name + L".new" }, tools(), cancel, nullptr);
         ok = r.started && r.code == 0 && MoveFileExW(fresh.c_str(), dir.c_str(), 0);
     }
     DeleteFileW(zip.c_str());
@@ -324,6 +326,213 @@ bool expand(const std::string& input, const Options& o, std::vector<std::string>
     out.push_back(is_web_url(input) || !file_exists(wide(input)) ? input : utf8(full_path(wide(input))));
     return true;
 }
+
+// A sound that is ready for whisper in the work folder.
+struct Ready {
+    size_t index = 0;          // in the list of the batch
+    std::wstring name = L"1";  // of its files, without extension
+    bool vorbis = false;
+    ULONGLONG used = 0;        // milliseconds
+    bool done = false;
+    Result res;
+    std::wstring file() const { return name + (vorbis ? L".ogg" : L".wav"); }
+};
+
+void warn(Result& res, const wchar_t* text) { res.warning += (res.warning.empty() ? L"" : L" ") + std::wstring(text); }
+
+std::wstring working(bool cuda)
+{
+    return cuda ? tr(L"Transcribiendo (GPU)", L"Transcribing (GPU)") : tr(L"Transcribiendo (CPU, más lento)", L"Transcribing (CPU, slower)");
+}
+
+// Gets the video if it is a link, and its sound. False with the error in the result.
+bool prepare(const std::string& input, const Options& o, const std::wstring& work, Ready& it, const std::atomic<bool>& cancel,
+             const Status& status)
+{
+    Result& res = it.res;
+    res.input = res.data.source = input;
+    const ULONGLONG begin = GetTickCount64();
+    std::wstring media;
+    if (is_web_url(input)) {
+        if (!fetch(input, o, work, media, res, cancel, status))
+            return false;
+    } else {
+        media = wide(input);
+        if (!file_exists(media)) {
+            res.error = tr(L"No es un enlace http(s) ni un archivo que exista.", L"It is not an http(s) link or a file that exists.");
+            return false;
+        }
+        const size_t slash = media.find_last_of(L"\\/");
+        const std::wstring name = slash == std::wstring::npos ? media : media.substr(slash + 1);
+        res.data.title = utf8(name.substr(0, name.rfind(L'.')));
+    }
+
+    const std::wstring preparing = tr(L"Preparando el audio", L"Preparing the audio");
+    status(preparing, 0);
+    it.vorbis = ogg_kind(media) == OggKind::Vorbis; // whisper reads it by itself, and Windows does not
+    const std::wstring sound = work + L"\\" + it.file();
+    if (it.vorbis ? !CopyFileW(media.c_str(), sound.c_str(), FALSE)
+                  : !decode_to_wav(media, sound, res.data.seconds, cancel, [&](int p) { status(preparing, p); }, res.error)) {
+        if (res.error.empty())
+            res.error = tr(L"No se pudo leer el archivo.", L"The file could not be read.");
+        return false;
+    }
+    it.used = GetTickCount64() - begin;
+    return true;
+}
+
+RunResult run_whisper(const Ready* items, size_t count, const Options& o, bool cuda, const std::wstring& work,
+                      const std::atomic<bool>& cancel, const std::function<void(const std::string&)>& line)
+{
+    // whisper reads its arguments in the code page of the system: only names without accents, from the work folder.
+    std::vector<std::wstring> a = { L"-m", L"..\\..\\tools\\ggml-large-v3-turbo-q5_0.bin", L"-l", wide(o.language), L"-osrt", L"-pp",
+                                    L"--vad", L"-vm", L"..\\..\\tools\\ggml-silero-v6.2.0.bin" };
+    if (!o.model.empty())
+        a[1] = o.model;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const DWORD threads = si.dwNumberOfProcessors / 2;
+    a.insert(a.end(), { L"-t", std::to_wstring(threads < 1 ? 1 : threads > 12 ? 12 : threads) });
+    if (!cuda)
+        a.push_back(L"-ng");
+    for (size_t i = 0; i < count; ++i)
+        a.insert(a.end(), { L"-f", items[i].file(), L"-of", items[i].name });
+    return run(engine_exe(cuda_package(o)), a, work, cancel, line);
+}
+
+// From the subtitles of whisper to the files of the user.
+void finish(Ready& it, const std::string& srt, const std::string& language_line, const Options& o)
+{
+    Result& res = it.res;
+    res.data.segments = parse_srt(srt);
+    if (it.vorbis && !res.data.segments.empty())
+        res.data.seconds = double(res.data.segments.back().end_ms) / 1000;
+    res.text = plain_text(to_paragraphs(res.data.segments));
+    if (res.text.empty()) {
+        res.error = tr(L"No se encontró voz en el audio.", L"No speech was found in the audio.");
+        return;
+    }
+    res.data.language = o.language == "auto" ? find_language(language_line) : o.language;
+    const std::string model = utf8(o.model.empty() ? model_path() : o.model);
+    res.data.model = model.substr(model.find_last_of("\\/") + 1);
+    if (longest_repeat(res.data.segments) >= 4)
+        warn(res, tr(L"Hay frases repetidas muchas veces: revisa esa parte, puede ser un error del modelo.",
+                     L"Some sentences repeat many times: check that part, it may be a mistake of the model."));
+    if (res.data.title.empty())
+        res.data.title = "video";
+    if (!save(out_dir(o), srt, res)) {
+        res.error = tr(L"No se pudo guardar el resultado en la carpeta de salida.", L"The result could not be saved in the output folder.");
+        return;
+    }
+    res.work_seconds = double(it.used) / 1000;
+    res.ok = true;
+}
+
+// One sound: with the graphics card and, if it fails, with the processor.
+void recognize(Ready& it, const Options& o, const std::wstring& work, const std::atomic<bool>& cancel, const Status& status)
+{
+    Result& res = it.res;
+    const ULONGLONG begin = GetTickCount64();
+    const std::wstring srt_path = work + L"\\" + it.name + L".srt";
+    const bool cuda = use_cuda(o);
+    RunResult r;
+    bool gpu_failed = false;
+    std::string language_line;
+    for (int attempt = 0; attempt < 2 && !cancel; ++attempt) {
+        res.gpu = false;
+        const std::wstring what = working(cuda && !attempt);
+        status(what, 0);
+        DeleteFileW(srt_path.c_str());
+        r = run_whisper(&it, 1, o, cuda && !attempt, work, cancel, [&](const std::string& l) {
+            if (l.find("progress =") != std::string::npos)
+                status(what, find_percent(l));
+            else if (l.find("auto-detected language") != std::string::npos)
+                language_line = l; // the start of a long output is not kept
+            else if (l.find("using CUDA") != std::string::npos)
+                res.gpu = true;
+        });
+        if ((r.started && r.code == 0 && file_exists(srt_path)) || !cuda)
+            break;
+        gpu_failed = true;
+    }
+    if (cancel) {
+        res.error = tr(L"Cancelado.", L"Cancelled.");
+        return;
+    }
+    std::string srt;
+    if (!r.started || r.code != 0 || !read_file(srt_path, srt)) {
+        save_log(r.output);
+        res.error = tr(L"Whisper no pudo terminar. Detalle en ", L"Whisper could not finish. Details in ") + data_dir() + L"\\last-error.log";
+        return;
+    }
+    if (gpu_failed) // if the CPU fails too, the problem is the file
+        warn(res, tr(L"La GPU falló (puede faltar memoria de video): se usó la CPU.",
+                     L"The GPU failed (it may lack video memory): the CPU was used."));
+    it.used += GetTickCount64() - begin;
+    finish(it, srt, language_line, o);
+}
+
+// Several sounds in one run, so the model is loaded once. Each one is saved as soon as it ends. If whisper stops,
+// the ones that are left are done one by one: a bad file does not take the others with it.
+void recognize_group(std::vector<Ready>& items, const Options& o, const std::wstring& work, const std::atomic<bool>& cancel,
+                     const Batch& batch)
+{
+    const bool cuda = use_cuda(o);
+    const std::wstring what = working(cuda);
+    ULONGLONG begin = GetTickCount64();
+    Ready* now = nullptr;
+    bool gpu = false;
+    std::string language_line;
+    auto close = [&] { // whisper went on: the subtitles of the one that was running are whole
+        std::string srt;
+        if (now && read_file(work + L"\\" + now->name + L".srt", srt)) {
+            now->used += GetTickCount64() - begin;
+            now->res.gpu = gpu;
+            finish(*now, srt, language_line, o);
+            now->done = true;
+            batch.end(now->index, now->res);
+        }
+        now = nullptr;
+        language_line.clear();
+        begin = GetTickCount64();
+    };
+    batch.status(what, 0);
+    const RunResult r = run_whisper(items.data(), items.size(), o, cuda, work, cancel, [&](const std::string& l) {
+        if (l.find("progress =") != std::string::npos) {
+            batch.status(what, find_percent(l));
+        } else if (l.find("auto-detected language") != std::string::npos) {
+            language_line = l;
+        } else if (l.find("using CUDA") != std::string::npos) {
+            gpu = true;
+        } else if (l.find("whisper_print_timings:") != std::string::npos) { // only after the last one
+            close();
+        } else if (l.find("processing '") != std::string::npos) {
+            if (now)
+                close();
+            for (Ready& it : items)
+                if (l.find("'" + utf8(it.file()) + "'") != std::string::npos)
+                    now = &it;
+        }
+    });
+    if (r.started && r.code == 0)
+        close();
+    bool logged = false;
+    for (Ready& it : items) {
+        if (it.done)
+            continue;
+        if (!cancel && !logged) {
+            save_log(r.output);
+            logged = true;
+        }
+        if (!cancel && &it == now)
+            warn(it.res, tr(L"Whisper se interrumpió en este archivo: se repitió por separado.",
+                            L"Whisper stopped in this file: it was done again by itself."));
+        recognize(it, o, work, cancel, batch.status);
+        batch.end(it.index, it.res);
+        if (cancel)
+            return;
+    }
+}
 } // namespace
 
 bool any_web(const std::vector<std::string>& inputs)
@@ -371,146 +580,86 @@ bool install_tools(const Options& o, bool web, const std::atomic<bool>& cancel, 
 
 Result transcribe(const std::string& input, const Options& o, const std::atomic<bool>& cancel, const Status& status)
 {
-    Result res;
-    res.input = res.data.source = input;
-    const ULONGLONG begin = GetTickCount64();
-    WorkDir work;
-    std::wstring media;
-    const bool web = is_web_url(input);
-    if (web) {
-        if (!fetch(input, o, work.path, media, res, cancel, status))
-            return res;
-    } else {
-        media = wide(input);
-        if (!file_exists(media)) {
-            res.error = tr(L"No es un enlace http(s) ni un archivo que exista.", L"It is not an http(s) link or a file that exists.");
-            return res;
-        }
-        const size_t slash = media.find_last_of(L"\\/");
-        const std::wstring name = slash == std::wstring::npos ? media : media.substr(slash + 1);
-        res.data.title = utf8(name.substr(0, name.rfind(L'.')));
-    }
-
-    const std::wstring preparing = tr(L"Preparando el audio", L"Preparing the audio");
-    status(preparing, 0);
-    const bool vorbis = ogg_kind(media) == OggKind::Vorbis; // whisper reads it by itself, and Windows does not
-    if (vorbis ? !CopyFileW(media.c_str(), (work.path + L"\\audio.ogg").c_str(), FALSE)
-               : !decode_to_wav(media, work.path + L"\\audio.wav", res.data.seconds, cancel,
-                                [&](int p) { status(preparing, p); }, res.error)) {
-        if (res.error.empty())
-            res.error = tr(L"No se pudo leer el archivo.", L"The file could not be read.");
-        return res;
-    }
-
-    // whisper reads its arguments in the code page of the system: only names without accents, from the work folder.
-    std::vector<std::wstring> a = { L"-m", L"..\\..\\tools\\ggml-large-v3-turbo-q5_0.bin", L"-f", vorbis ? L"audio.ogg" : L"audio.wav",
-                                    L"-l", wide(o.language), L"-osrt", L"-of", L"out", L"-pp",
-                                    L"--vad", L"-vm", L"..\\..\\tools\\ggml-silero-v6.2.0.bin" };
-    if (!o.model.empty())
-        a[1] = o.model;
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const DWORD threads = si.dwNumberOfProcessors / 2;
-    a.insert(a.end(), { L"-t", std::to_wstring(threads < 1 ? 1 : threads > 12 ? 12 : threads) });
-
-    const std::wstring srt_path = work.path + L"\\out.srt";
-    const std::wstring exe = engine_exe(cuda_package(o));
-    const bool cuda = use_cuda(o);
-    if (!cuda)
-        a.push_back(L"-ng");
-    RunResult r;
-    std::string language_line;
-    for (int attempt = 0; attempt < 2 && !cancel; ++attempt) {
-        res.gpu = false;
-        const std::wstring what = cuda && !attempt ? tr(L"Transcribiendo (GPU)", L"Transcribing (GPU)")
-                                          : tr(L"Transcribiendo (CPU, más lento)", L"Transcribing (CPU, slower)");
-        status(what, 0);
-        if (attempt)
-            a.push_back(L"-ng");
-        DeleteFileW(srt_path.c_str());
-        r = run(exe, a, work.path, cancel, [&](const std::string& l) {
-            if (l.find("progress =") != std::string::npos)
-                status(what, find_percent(l));
-            else if (l.find("auto-detected language") != std::string::npos)
-                language_line = l; // the start of a long output is not kept
-            else if (l.find("using CUDA") != std::string::npos)
-                res.gpu = true;
-        });
-        if ((r.started && r.code == 0 && file_exists(srt_path)) || !cuda)
-            break;
-        if (!attempt)
-            res.warning = tr(L"La GPU falló (puede faltar memoria de video): se usó la CPU.",
-                             L"The GPU failed (it may lack video memory): the CPU was used.");
-    }
-    if (cancel) {
-        res.error = tr(L"Cancelado.", L"Cancelled.");
-        return res;
-    }
-    std::string srt;
-    if (!r.started || r.code != 0 || !read_file(srt_path, srt)) {
-        save_log(r.output);
-        res.error = tr(L"Whisper no pudo terminar. Detalle en ", L"Whisper could not finish. Details in ") + data_dir() + L"\\last-error.log";
-        return res;
-    }
-    res.data.segments = parse_srt(srt);
-    if (vorbis && !res.data.segments.empty())
-        res.data.seconds = double(res.data.segments.back().end_ms) / 1000;
-    res.text = plain_text(to_paragraphs(res.data.segments));
-    if (res.text.empty()) {
-        res.error = tr(L"No se encontró voz en el audio.", L"No speech was found in the audio.");
-        return res;
-    }
-    res.data.language = o.language == "auto" ? find_language(language_line) : o.language;
-    const std::string model = utf8(o.model.empty() ? model_path() : o.model);
-    res.data.model = model.substr(model.find_last_of("\\/") + 1);
-    if (longest_repeat(res.data.segments) >= 4)
-        res.warning += (res.warning.empty() ? L"" : L" ") +
-                       std::wstring(tr(L"Hay frases repetidas muchas veces: revisa esa parte, puede ser un error del modelo.",
-                                       L"Some sentences repeat many times: check that part, it may be a mistake of the model."));
-    if (res.data.title.empty())
-        res.data.title = "video";
-    if (!save(out_dir(o), srt, res)) {
-        res.error = tr(L"No se pudo guardar el resultado en la carpeta de salida.", L"The result could not be saved in the output folder.");
-        return res;
-    }
-    res.work_seconds = double(GetTickCount64() - begin) / 1000;
-    res.ok = true;
-    return res;
+    const WorkDir work;
+    Ready it;
+    if (prepare(input, o, work.path, it, cancel, status))
+        recognize(it, o, work.path, cancel, status);
+    return it.res;
 }
 
 bool transcribe_all(const std::vector<std::string>& inputs, const Options& o, const std::atomic<bool>& cancel,
                     const Batch& batch, std::wstring& error)
 {
     std::vector<std::string> list;
+    std::vector<std::wstring> errors; // of each one of the list: an input that could not be read stays in it, and is told
     clean_old_work();
-    for (const std::string& i : inputs)
-        if (!cancel && !expand(i, o, list, cancel, batch.status, error) && inputs.size() == 1)
+    for (const std::string& i : inputs) {
+        std::wstring why;
+        if (cancel || expand(i, o, list, cancel, batch.status, why)) {
+            errors.resize(list.size());
+            continue;
+        }
+        if (inputs.size() == 1) {
+            error = why;
             return false;
+        }
+        list.push_back(i);
+        errors.push_back(why);
+    }
     if (cancel || list.empty() || !batch.items(list))
         return false;
     std::string done;
     if (list.size() > 1)
         read_file(out_dir(o) + L"\\transcripts.jsonl", done);
+    auto is_done = [&](size_t i) { return done.find(",\"source\":" + json_quote(list[i]) + ",") != std::string::npos; };
     int refused = 0;
     bool visited = false;
-    for (size_t i = 0; i < list.size() && !cancel; ++i) {
-        batch.begin(i);
-        Result r;
-        if (done.find(",\"source\":" + json_quote(list[i]) + ",") != std::string::npos) {
-            r.ok = r.skipped = true;
+    for (size_t i = 0; i < list.size() && !cancel;) {
+        if (!errors[i].empty() || is_done(i)) {
+            Result r;
+            r.ok = r.skipped = errors[i].empty();
+            r.error = errors[i];
             r.input = r.data.source = r.data.title = list[i];
-        } else {
-            const bool web = is_web_url(list[i]);
-            if (web && visited) { // sites block who asks for many videos in a row
-                batch.status(tr(L"Pausa para que el sitio no bloquee", L"Pause so that the site does not block"), -1);
-                for (ULONGLONG end = GetTickCount64() + 5000 + GetTickCount64() % 5000; GetTickCount64() < end && !cancel;)
-                    Sleep(50);
-            }
-            visited = visited || web;
-            r = transcribe(list[i], o, cancel, batch.status);
+            batch.begin(i);
+            batch.end(i++, r);
+            continue;
         }
-        batch.end(i, r);
-        refused = r.needs_session ? refused + 1 : r.skipped ? refused : 0;
+        if (!is_web_url(list[i])) {
+            // Groups that are not big: their sounds are in the disk at the same time, 110 MB for each hour.
+            const WorkDir work;
+            std::vector<Ready> group;
+            for (double seconds = 0; i < list.size() && !cancel && group.size() < 20 && seconds < 3600 && !is_web_url(list[i]) &&
+                                     errors[i].empty() && !is_done(i); ++i) {
+                Ready it;
+                it.index = i;
+                it.name = std::to_wstring(group.size() + 1);
+                batch.begin(i);
+                if (prepare(list[i], o, work.path, it, cancel, batch.status)) {
+                    seconds += it.res.data.seconds;
+                    group.push_back(std::move(it));
+                } else {
+                    batch.end(i, it.res);
+                }
+            }
+            if (group.size() == 1 && !cancel) {
+                recognize(group[0], o, work.path, cancel, batch.status);
+                batch.end(group[0].index, group[0].res);
+            } else if (!group.empty() && !cancel) {
+                recognize_group(group, o, work.path, cancel, batch);
+            }
+            refused = 0;
+            continue;
+        }
+        batch.begin(i);
+        if (visited) { // sites block who asks for many videos in a row
+            batch.status(tr(L"Pausa para que el sitio no bloquee", L"Pause so that the site does not block"), -1);
+            for (ULONGLONG end = GetTickCount64() + 5000 + GetTickCount64() % 5000; GetTickCount64() < end && !cancel;)
+                Sleep(50);
+        }
+        visited = true;
+        const Result r = transcribe(list[i], o, cancel, batch.status);
+        batch.end(i++, r);
+        refused = r.needs_session ? refused + 1 : 0;
         if (refused == 3) { // going on would only make the site block for longer
             error = tr(L"El sitio rechazó 3 videos seguidos: se detuvo el lote. Lo hecho no se repite al volver a empezar.",
                        L"The site refused 3 videos in a row: the batch stopped. What is done is not repeated next time.");

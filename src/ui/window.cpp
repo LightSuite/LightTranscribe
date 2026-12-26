@@ -451,6 +451,15 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
         if (s.empty() && g.done)
             s = std::to_wstring(g.done - g.failed) + tr(L" listos, ", L" done, ") + std::to_wstring(g.failed) +
                 tr(L" con error. Guardado en Documentos\\LightTranscribe.", L" failed. Saved in Documents\\LightTranscribe.");
+        size_t missing = g.failed;
+        for (size_t i = 0; i < g.results.size(); ++i)
+            if (g.results[i].input.empty()) { // it was not started
+                set_cell(i, 1, tr(L"Pendiente", L"Not done"));
+                ++missing;
+            }
+        if (missing && g.results.size() > 1 && e->empty())
+            s += tr(L" Pendientes: ", L" Missing: ") + std::to_wstring(missing) +
+                 tr(L". Pulsa Transcribir para procesar solo lo que falta.", L". Press Transcribe to process only what is missing.");
         SetWindowTextW(g.status, s.empty() ? tr(L"Listo.", L"Ready.") : s.c_str());
         InvalidateRect(g.status, nullptr, TRUE);
         FlashWindow(w, GetForegroundWindow() != w);

@@ -16,7 +16,7 @@ In `Documents\LightTranscribe`:
 | `<title>.srt` | Subtitles |
 | `transcripts.jsonl` | Data: one line of JSON for each video of the folder, with the whole text and every segment in seconds |
 
-A batch can be cancelled and started again: what is already in `transcripts.jsonl` is not repeated. One link by itself is always done again.
+A batch can be cancelled and started again: what is already in `transcripts.jsonl` is not repeated, and what failed or was not reached is done. One link by itself is always done again.
 
 ## First use
 
