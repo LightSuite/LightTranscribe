@@ -6,6 +6,12 @@
 
 Paste links (YouTube, Instagram and the other sites that yt-dlp knows), a YouTube list or channel, or add files and whole folders. The speech is recognized by Whisper large-v3-turbo on your graphics card, or on the processor if there is no NVIDIA card. Music and silence are skipped, so it does not invent text for them.
 
+## Download
+
+`LightTranscribe-v*-win64.zip` from [Releases](https://github.com/LightSuite/LightTranscribe/releases/latest): extract it and run `LightTranscribe.exe`. The exe is not signed, so SmartScreen can show a warning the first time. The ZIP has its `.sha256` to check it.
+
+It needs Windows 10 or 11 of 64 bits, and disk for the engines: 1.8 GB with an NVIDIA card, 0.6 GB without.
+
 ## What you get
 
 In `Documents\LightTranscribe`:
@@ -16,7 +22,16 @@ In `Documents\LightTranscribe`:
 | `<title>.srt` | Subtitles |
 | `transcripts.jsonl` | Data: one line of JSON for each video of the folder, with the whole text and every segment in seconds |
 
-A batch can be cancelled and started again: what is already in `transcripts.jsonl` is not repeated, and what failed or was not reached is done. One link by itself is always done again.
+## Batches
+
+- Each transcript is saved as soon as it is ready, so cancelling loses only the one that was running.
+- One bad file, link or folder does not stop the others. It is marked as failed, with the reason.
+- Start the same batch again to do only what is missing: what is already in `transcripts.jsonl` is not repeated. One link or file by itself is always done again.
+- Local files are recognized in groups, so the model is loaded once: twenty voice messages of 8 seconds took 7 seconds instead of 27. A group ends at 20 files or one hour of sound, because its temporary files take 110 MB for each hour. If the engine stops, the files that are left are done one by one.
+
+## Speed
+
+Six minutes of speech took about 10 seconds with an RTX 4090. With only the processor, a Ryzen 9 9900X, speech was done about 3 times faster than it lasts.
 
 ## First use
 
@@ -47,7 +62,7 @@ LightTranscribe.exe --auto [options] <link, list, file or folder>...
 --download       allow the download of what is missing
 ```
 
-One line of JSON for each video. Exit code: 0 all done, 1 some failed, 2 wrong use, 3 tools missing.
+One line of JSON for each video, also for what failed. If something is missing at the end of a batch, the count goes to stderr. Exit code: 0 all done, 1 some failed, 2 wrong use, 3 tools missing.
 
 ## Limits
 
@@ -56,7 +71,8 @@ One line of JSON for each video. Exit code: 0 all done, 1 some failed, 2 wrong u
 - After 3 refusals in a row the batch stops, so the block does not get longer.
 - Live streams, DRM and Instagram profiles are not supported. A link with several videos gives only the first one, except lists and channels of YouTube.
 - Names, figures and technical words can be wrong. Check them before quoting. It does not tell who is speaking.
-- Files are opened with the codecs of Windows: MP4, MOV, MKV, WebM, MP3, M4A, WAV, FLAC and WMA. OGG with Opus (voice messages of WhatsApp) and with Vorbis work too.
+- Where the same sentences repeat, a subtitle can join several of them and stay too long. The text is complete.
+- Files are opened with the codecs of Windows: MP4, MOV, MKV, WebM, MP3, M4A, WAV, FLAC and WMA. If a video has several sound tracks, the first one is used. OGG with Opus (voice messages of WhatsApp) and with Vorbis work too.
 - Transcribe only what you may use: the terms of each site and the rights of the author still apply.
 
 ## Privacy

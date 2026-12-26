@@ -13,6 +13,8 @@ Rules:
 - `scripts\build.bat` must end in `BUILD_OK`. The limit is 500 KB.
 - A new version of a tool changes its URL, SHA-256 and folder name together.
 - What comes from a link goes to yt-dlp only after `--`, and only if `is_web_url` accepts it.
-- whisper-cli gets relative names without accents: the user folder may have them.
+- whisper-cli and tar get relative names without accents: the user folder may have them.
+- whisper-cli keeps `-mc 0`: with the text before as context, it skips sentences that repeat.
+- What fails in a batch is told with its reason, and the others go on. Nothing is left out in silence.
 - The format of `transcripts.jsonl` is an interface: add fields, do not rename them. `transcribe_all` looks for `,"source":` in it.
 - Never commit, push, tag or publish unless the user asks.
