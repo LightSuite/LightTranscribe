@@ -393,6 +393,7 @@ RunResult run_whisper(const Ready* items, size_t count, const Options& o, bool c
     GetSystemInfo(&si);
     const DWORD threads = si.dwNumberOfProcessors / 2;
     a.insert(a.end(), { L"-t", std::to_wstring(threads < 1 ? 1 : threads > 12 ? 12 : threads) });
+    a.insert(a.end(), { L"-mc", L"0" }); // with the text before as context, it skips sentences that repeat
     if (!cuda)
         a.push_back(L"-ng");
     for (size_t i = 0; i < count; ++i)
