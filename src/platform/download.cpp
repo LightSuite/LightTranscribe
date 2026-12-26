@@ -4,17 +4,61 @@
 #include <winhttp.h>
 
 namespace {
+// Asynchronous: it is the only mode of WinHTTP where a call that waits for the network can be left at any moment.
 struct Http {
     HINTERNET s = nullptr, c = nullptr, r = nullptr;
+    HANDLE answered = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool ok = false; // of the last call
+    DWORD got = 0;   // bytes in data
+    std::vector<char> data = std::vector<char>(256 * 1024);
+
     ~Http()
     {
-        for (HINTERNET h : { r, c, s })
+        if (r) {
+            WinHttpCloseHandle(r);
+            WaitForSingleObject(closed, INFINITE); // until then WinHTTP may write here
+        }
+        for (HINTERNET h : { c, s })
             if (h)
                 WinHttpCloseHandle(h);
+        for (HANDLE h : { answered, closed })
+            if (h)
+                CloseHandle(h);
+    }
+    static void CALLBACK on_status(HINTERNET, DWORD_PTR context, DWORD what, void*, DWORD size)
+    {
+        Http* h = reinterpret_cast<Http*>(context);
+        if (!h)
+            return;
+        if (what == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+            SetEvent(h->closed);
+            return;
+        }
+        if (what == WINHTTP_CALLBACK_STATUS_READ_COMPLETE)
+            h->got = size;
+        else if (what != WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE && what != WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE &&
+                 what != WINHTTP_CALLBACK_STATUS_REQUEST_ERROR)
+            return;
+        h->ok = what != WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+        SetEvent(h->answered);
+    }
+    bool wait(BOOL started, const std::atomic<bool>& cancel)
+    {
+        while (started && !cancel)
+            if (WaitForSingleObject(answered, 50) != WAIT_TIMEOUT)
+                return ok;
+        return false;
+    }
+    // The next bytes, in data. At the end there are 0.
+    bool read(const std::atomic<bool>& cancel)
+    {
+        return wait(WinHttpReadData(r, data.data(), DWORD(data.size()), nullptr), cancel);
     }
 };
 
-bool open(Http& h, const std::wstring& url, unsigned long long from, DWORD& status, unsigned long long& length)
+bool open(Http& h, const std::wstring& url, unsigned long long from, DWORD& status, unsigned long long& length,
+          const std::atomic<bool>& cancel)
 {
     wchar_t host[256];
     URL_COMPONENTS u{};
@@ -23,26 +67,32 @@ bool open(Http& h, const std::wstring& url, unsigned long long from, DWORD& stat
     u.dwHostNameLength = 256;
     u.dwUrlPathLength = DWORD(-1);
     u.dwExtraInfoLength = DWORD(-1);
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &u) || u.nScheme != INTERNET_SCHEME_HTTPS)
+    if (!h.answered || !h.closed || !WinHttpCrackUrl(url.c_str(), 0, 0, &u) || u.nScheme != INTERNET_SCHEME_HTTPS)
         return false;
-    h.s = WinHttpOpen(L"LightTranscribe", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (!h.s)
+    h.s = WinHttpOpen(L"LightTranscribe", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, WINHTTP_FLAG_ASYNC);
+    if (!h.s || WinHttpSetStatusCallback(h.s, Http::on_status, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                         0) == WINHTTP_INVALID_STATUS_CALLBACK)
         return false;
     WinHttpSetTimeouts(h.s, 15000, 15000, 30000, 30000);
     h.c = WinHttpConnect(h.s, host, u.nPort, 0);
     // The default policy never goes from HTTPS to HTTP.
-    h.r = h.c ? WinHttpOpenRequest(h.c, L"GET", u.lpszUrlPath, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr;
-    if (!h.r)
+    HINTERNET r = h.c ? WinHttpOpenRequest(h.c, L"GET", u.lpszUrlPath, nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE) : nullptr;
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(&h);
+    if (!r || !WinHttpSetOption(r, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context)) {
+        if (r)
+            WinHttpCloseHandle(r);
         return false;
+    }
+    h.r = r;
     const std::wstring range = from ? L"Range: bytes=" + std::to_wstring(from) + L"-" : L"";
-    if (!WinHttpSendRequest(h.r, from ? range.c_str() : nullptr, from ? DWORD(-1) : 0, nullptr, 0, 0, 0) ||
-        !WinHttpReceiveResponse(h.r, nullptr))
+    if (!h.wait(WinHttpSendRequest(r, from ? range.c_str() : nullptr, from ? DWORD(-1) : 0, nullptr, 0, 0, context), cancel) ||
+        !h.wait(WinHttpReceiveResponse(r, nullptr), cancel))
         return false;
     DWORD n = sizeof status;
-    WinHttpQueryHeaders(h.r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &n, nullptr);
+    WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &n, nullptr);
     wchar_t len[32] = {};
     n = sizeof len;
-    length = WinHttpQueryHeaders(h.r, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, len, &n, nullptr) ? wcstoull(len, nullptr, 10) : 0;
+    length = WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, len, &n, nullptr) ? wcstoull(len, nullptr, 10) : 0;
     return true;
 }
 
@@ -81,9 +131,10 @@ bool download(const std::wstring& url, const std::wstring& dest, const std::stri
 {
     const std::wstring part = dest + L".part";
     error = tr(L"No se pudo descargar. Revisa la conexión.", L"Could not download. Check the connection.");
+    bool resumed = file_exists(part); // it may be a piece of another version
     for (int attempt = 0; attempt < 5 && !cancel; ++attempt) {
-        if (attempt)
-            Sleep(1000 * attempt);
+        for (int i = 0; i < 20 * attempt && !cancel; ++i)
+            Sleep(50);
         HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
         if (f == INVALID_HANDLE_VALUE) {
             error = tr(L"No se puede escribir en la carpeta de la aplicación.", L"Cannot write in the folder of the program.");
@@ -95,7 +146,7 @@ bool download(const std::wstring& url, const std::wstring& dest, const std::stri
         DWORD status = 0;
         unsigned long long length = 0;
         bool done = false;
-        if (open(h, url, (unsigned long long)at.QuadPart, status, length)) {
+        if (open(h, url, (unsigned long long)at.QuadPart, status, length, cancel)) {
             if (status == 416) {
                 done = true; // nothing is left: the hash decides
             } else if (status == 200 || status == 206) {
@@ -105,21 +156,20 @@ bool download(const std::wstring& url, const std::wstring& dest, const std::stri
                 SetEndOfFile(f);
                 const unsigned long long all = length ? length + (unsigned long long)at.QuadPart : 0;
                 unsigned long long have = (unsigned long long)at.QuadPart;
-                std::vector<char> b(256 * 1024);
-                DWORD n = 0, w = 0;
+                DWORD w = 0;
                 bool ok = true;
-                while (!cancel && (ok = WinHttpReadData(h.r, b.data(), DWORD(b.size()), &n) != 0) && n) {
-                    if (!WriteFile(f, b.data(), n, &w, nullptr) || w != n) {
+                while ((ok = h.read(cancel)) && h.got) {
+                    if (!WriteFile(f, h.data.data(), h.got, &w, nullptr) || w != h.got) {
                         CloseHandle(f);
                         DeleteFileW(part.c_str());
                         error = tr(L"No hay espacio en el disco.", L"The disk is full.");
                         return false;
                     }
-                    have += n;
+                    have += h.got;
                     if (progress && all)
                         progress(int(have * 100 / all));
                 }
-                done = ok && !cancel && (!all || have == all);
+                done = ok && (!all || have == all);
             }
         }
         CloseHandle(f);
@@ -138,6 +188,9 @@ bool download(const std::wstring& url, const std::wstring& dest, const std::stri
             DeleteFileW(part.c_str());
             error = tr(L"La descarga no coincide con su SHA-256 y se descartó.",
                        L"The download does not match its SHA-256 and was discarded.");
+            if (!resumed) // a whole one again would be the same
+                return false;
+            resumed = false;
         }
     }
     if (cancel)
@@ -149,12 +202,11 @@ bool download_text(const std::wstring& url, std::string& out, const std::atomic<
 {
     out.clear();
     Http h;
-    DWORD status = 0, n = 0;
+    DWORD status = 0;
     unsigned long long length = 0;
-    char b[8192];
-    bool ok = open(h, url, 0, status, length) && status == 200;
-    while (ok && !cancel && out.size() < (1 << 20) && (ok = WinHttpReadData(h.r, b, sizeof b, &n) != 0) && n)
-        out.append(b, n);
+    bool ok = open(h, url, 0, status, length, cancel) && status == 200;
+    while (ok && out.size() < (1 << 20) && (ok = h.read(cancel)) && h.got)
+        out.append(h.data.data(), h.got);
     if (!ok)
         error = tr(L"No se pudo descargar. Revisa la conexión.", L"Could not download. Check the connection.");
     return ok && !cancel;

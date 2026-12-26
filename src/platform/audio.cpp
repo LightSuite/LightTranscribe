@@ -190,11 +190,11 @@ bool opus_packet(IMFTransform* t, const OggPacket& p, LONGLONG at, std::vector<f
     }
 }
 
-bool decode_opus(const std::string& file, HANDLE f, double& seconds, const std::atomic<bool>& cancel,
-                 const Progress& progress, std::wstring& error)
+bool opus_link(const uint8_t* data, size_t size, Wav& wav, const std::atomic<bool>& cancel, const Progress& progress,
+               std::wstring& error)
 {
     error = unreadable();
-    OggReader ogg(reinterpret_cast<const uint8_t*>(file.data()), file.size());
+    OggReader ogg(data, size);
     OggPacket p;
     OpusHeader h;
     if (!ogg.next(&p) || !parse_opus_header(p.data.data(), p.data.size(), &h) || h.streams > 1 || !ogg.next(&p))
@@ -223,8 +223,7 @@ bool decode_opus(const std::string& file, HANDLE f, double& seconds, const std::
     }
     CoTaskMemFree(list);
     const UINT32 ch = UINT32(h.channels);
-    Wav wav(f);
-    if (!t.p || !opus_types(t.p, ch) || !wav.open() || !wav.format(48000, ch))
+    if (!t.p || !opus_types(t.p, ch) || !wav.format(48000, ch))
         return false;
     std::vector<float> block;
     long long at = 0;
@@ -244,10 +243,35 @@ bool decode_opus(const std::string& file, HANDLE f, double& seconds, const std::
         if (total > h.skip && at + samples > total)
             keep = total - at - skip;
         at += samples;
-        if (keep > 0 && !wav.add(block.data() + skip * ch, size_t(keep)))
-            break;
+        if (keep > 0 && !wav.add(block.data() + skip * ch, size_t(keep))) {
+            error = tr(L"No se pudo escribir el audio temporal.", L"Could not write the temporary audio.");
+            return false;
+        }
         if (progress && total > 0)
             progress(int(at >= total ? 100 : at * 100 / total));
+    }
+    return true;
+}
+
+// Recordings that were joined are one file with several streams, one after the other.
+bool decode_opus(const std::string& file, HANDLE f, double& seconds, const std::atomic<bool>& cancel,
+                 const Progress& progress, std::wstring& error)
+{
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(file.data());
+    Wav wav(f);
+    error = unreadable();
+    if (!wav.open())
+        return false;
+    for (size_t at = 0, size = 0; at < file.size(); at += size) {
+        size = OggReader(data + at, file.size() - at).next_link();
+        if (!size)
+            size = file.size() - at;
+        auto part = [&](int p) {
+            if (progress)
+                progress(int((double(at) * 100 + double(size) * p) / double(file.size())));
+        };
+        if (!opus_link(data + at, size, wav, cancel, part, error))
+            return false;
     }
     return finish(wav, seconds, error);
 }

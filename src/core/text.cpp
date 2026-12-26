@@ -392,7 +392,12 @@ int longest_repeat(const std::vector<Segment>& segments)
 
 FetchError classify_fetch_error(const std::string& message)
 {
-    const std::string m = lower(message);
+    std::string m = lower(message);
+    // "[site] id: message": the id may have any word or number inside.
+    const size_t site = m.empty() || m[0] != '[' ? std::string::npos : m.find("] ");
+    const size_t id = site == std::string::npos ? site : m.find(": ", site);
+    if (id != std::string::npos && m.find(' ', site + 2) == id + 1)
+        m.erase(0, id + 2);
     auto has = [&](const char* s) { return m.find(s) != std::string::npos; };
     if (has("could not copy") || has("failed to decrypt") || has("could not find firefox cookies"))
         return FetchError::CookiesLocked;
@@ -403,7 +408,7 @@ FetchError classify_fetch_error(const std::string& message)
     if (has("login") || has("log in") || has("sign in") || has("cookies") || has("rate-limit") ||
         has("private video") || has("empty media response"))
         return FetchError::NeedsSession;
-    if (has("unavailable") || has("removed") || has("404") || has("not exist"))
+    if (has("unavailable") || has("removed") || has("http error 404") || has("not exist"))
         return FetchError::Unavailable;
     return FetchError::Other;
 }

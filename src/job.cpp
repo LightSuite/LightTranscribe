@@ -1,5 +1,9 @@
 #include "job.h"
 
+#include "core/ogg.h"
+
+#include <algorithm>
+
 namespace {
 // Everything that is fixed is pinned by SHA-256. yt-dlp is not: sites change and only the latest one works, so
 // it is checked against the list of its own release.
@@ -377,8 +381,26 @@ bool prepare(const std::string& input, const Options& o, const std::wstring& wor
             res.error = tr(L"No se pudo leer el archivo.", L"The file could not be read.");
         return false;
     }
+    std::string all;
+    if (it.vorbis && read_file(sound, all) && OggReader(reinterpret_cast<const uint8_t*>(all.data()), all.size()).next_link())
+        warn(res, tr(L"El archivo tiene varias grabaciones seguidas: se transcribió solo la primera.",
+                     L"The file has several recordings one after the other: only the first one was transcribed."));
     it.used = GetTickCount64() - begin;
     return true;
+}
+
+// whisper cannot open a model with accents in its path: it gets another name of the same file, in the work folder.
+std::wstring model_argument(const std::wstring& model, const std::wstring& work)
+{
+    if (std::all_of(model.begin(), model.end(), [](wchar_t c) { return c < 128; }))
+        return model;
+    const std::wstring name = L"model.bin", link = work + L"\\" + name;
+    // The attributes belong to the file and not to the name: one that is read-only could not be removed without changing the
+    // one of the user. Another disk needs a copy too.
+    if (!file_exists(link) && ((GetFileAttributesW(model.c_str()) & FILE_ATTRIBUTE_READONLY) ||
+                               !CreateHardLinkW(link.c_str(), model.c_str(), nullptr)))
+        CopyFileW(model.c_str(), link.c_str(), TRUE);
+    return name;
 }
 
 RunResult run_whisper(const Ready* items, size_t count, const Options& o, bool cuda, const std::wstring& work,
@@ -388,7 +410,7 @@ RunResult run_whisper(const Ready* items, size_t count, const Options& o, bool c
     std::vector<std::wstring> a = { L"-m", L"..\\..\\tools\\ggml-large-v3-turbo-q5_0.bin", L"-l", wide(o.language), L"-osrt", L"-pp",
                                     L"--vad", L"-vm", L"..\\..\\tools\\ggml-silero-v6.2.0.bin" };
     if (!o.model.empty())
-        a[1] = o.model;
+        a[1] = model_argument(o.model, work);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     const DWORD threads = si.dwNumberOfProcessors / 2;

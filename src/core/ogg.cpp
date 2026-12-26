@@ -145,22 +145,29 @@ int64_t OggReader::last_granule() const
     return last;
 }
 
-bool OggReader::chained() const
+size_t OggReader::next_link() const
 {
-    size_t at = 0;
-    bool first = true, ended = false;
-    uint32_t serial = 0;
+    // The first pages of all the streams that sound together go before any other: a later one starts another link,
+    // also when the one before was cut and does not tell its end.
+    size_t at = 0, before = 0, end = 0;
+    bool inside = false;
     Page p;
     while (page_at(&at, &p)) {
-        if (first)
-            serial = p.serial;
-        first = false;
-        if (ended && (p.flags & 2))
-            return true;
-        ended = ended || (p.serial == serial && (p.flags & 4));
-        at = p.end;
+        // Pages have nothing between them. If there is a gap, the page before may be a cut one that took the start of a link.
+        if (at != end) {
+            Page q;
+            for (size_t i = before + 1; page_at(&i, &q) && i < at; ++i)
+                if (q.flags & 2)
+                    return i;
+        }
+        before = at;
+        const bool first = (p.flags & 2) != 0;
+        if (inside && first)
+            return at;
+        inside = inside || !first;
+        at = end = p.end;
     }
-    return false;
+    return 0;
 }
 
 bool parse_opus_header(const uint8_t* d, size_t size, OpusHeader* out)

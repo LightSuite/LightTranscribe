@@ -102,6 +102,9 @@ int main()
     CHECK(classify_fetch_error("[Instagram] x: login required") == FetchError::NeedsSession);
     CHECK(classify_fetch_error("Unsupported URL: https://a") == FetchError::Unsupported);
     CHECK(classify_fetch_error("Video unavailable") == FetchError::Unavailable);
+    CHECK(classify_fetch_error("[x] a: Unable to download webpage: HTTP Error 404: Not Found") == FetchError::Unavailable);
+    CHECK(classify_fetch_error("[youtube] a404_login-: Requested format is not available") == FetchError::Other);
+    CHECK(classify_fetch_error("[youtube] removed1234: Sign in to confirm your age") == FetchError::NeedsSession);
     CHECK(classify_fetch_error("[Errno 11001] getaddrinfo failed") == FetchError::Network);
     CHECK(classify_fetch_error("Could not copy Chrome cookie database") == FetchError::CookiesLocked);
     CHECK(classify_fetch_error("odd") == FetchError::Other);
@@ -115,39 +118,71 @@ int main()
     CHECK(to_paragraphs(endless).size() == 2);
 
     // Two pages: a packet that goes from one to the other, and a short one.
-    auto page = [](int flags, long long granule, std::vector<uint8_t> lacing, size_t body) {
+    auto page = [](int flags, long long granule, std::vector<uint8_t> lacing, const std::string& body, int serial = 0) {
         std::string p = "OggS";
         p.push_back(0);
         p.push_back(char(flags));
         for (int i = 0; i < 8; ++i)
             p.push_back(char(granule >> (8 * i)));
-        p.append(12, '\0');
+        p.push_back(char(serial));
+        p.append(11, '\0');
         p.push_back(char(lacing.size()));
         p.append(reinterpret_cast<const char*>(lacing.data()), lacing.size());
-        return p + std::string(body, 'x');
+        return p + body;
     };
-    const std::string two = page(2, -1, { 255 }, 255) + page(5, 960, { 10, 3 }, 13);
+    const std::string two = page(2, -1, { 255 }, std::string(255, 'x')) + page(5, 960, { 10, 3 }, std::string(13, 'x'));
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(two.data());
     OggReader ogg(raw, two.size());
     OggPacket pk;
     CHECK(ogg.next(&pk) && pk.data.size() == 265 && pk.granule == -1);
     CHECK(ogg.next(&pk) && pk.data.size() == 3 && pk.granule == 960 && pk.last && !ogg.next(&pk));
+    CHECK(ogg.next_link() == 0);
+
+    // Opus with two channels, and with six in four streams.
+    const std::string stereo("OpusHead\1\2\x38\1\x80\xbb\0\0\0\0\0", 19);
+    const std::string six("OpusHead\1\6\x38\1\x80\xbb\0\0\0\0\1\4\2\0\4\1\2\3\5", 27);
+    auto parse = [](const std::string& h, OpusHeader* out) {
+        const std::vector<uint8_t> exact(h.begin(), h.end());
+        return parse_opus_header(exact.data(), exact.size(), out);
+    };
+    OpusHeader head;
+    CHECK(parse(stereo, &head) && head.channels == 2 && head.skip == 312 && head.streams == 1 && head.coupled == 1);
+    CHECK(parse(six, &head) && head.channels == 6 && head.streams == 4 && head.coupled == 2 && head.map[5] == 5);
+    CHECK(!parse(six.substr(0, 26), &head) && !parse(stereo.substr(0, 18), &head));
+    auto opus = [&](const std::string& h, int end, int serial) {
+        return page(2, 0, { uint8_t(h.size()) }, h, serial) + page(0, 0, { 8 }, "OpusTags", serial) +
+               page(end, 1920, { 3, 2 }, "\x78yz\x7b\2", serial);
+    };
+    auto next_link = [](const std::string& s) { return OggReader(reinterpret_cast<const uint8_t*>(s.data()), s.size()).next_link(); };
+    const std::string one = opus(stereo, 4, 1), cut = opus(stereo, 0, 1);
+    CHECK(next_link(one) == 0 && next_link("") == 0);
+    CHECK(next_link(one + opus(six, 4, 2)) == one.size() && next_link(one + one) == one.size());
+    CHECK(next_link(cut + one) == cut.size()); // the first one does not tell its end
+    for (size_t lost = 1; lost < 5; ++lost)
+        CHECK(next_link(one.substr(0, one.size() - lost) + one) == one.size() - lost);
+    CHECK(next_link(page(2, 0, { 1 }, "a", 1) + page(2, 0, { 1 }, "b", 2) + page(0, 9, { 1 }, "a", 1)) == 0); // together
+
     unsigned seed = 1;
-    for (int k = 0; k < 20000; ++k) { // damaged files: the sanitizers look
-        std::string bad = two.substr(0, (seed = seed * 1103515245 + 12345) / 65536 % (two.size() + 1));
-        for (int j = 0; j < 4 && !bad.empty(); ++j) {
+    int headers = 0;
+    for (const std::string& good : { two, one, opus(six, 4, 1), one + opus(six, 4, 2) })
+        for (int k = 0; k < 20000; ++k) { // damaged files: AddressSanitizer looks, so the memory has the exact size
             seed = seed * 1103515245 + 12345;
-            bad[seed / 65536 % bad.size()] = char(seed >> 8);
+            std::string bad = k % 2 ? good : good.substr(0, seed / 65536 % (good.size() + 1));
+            for (int j = 0; j < 4 && !bad.empty(); ++j) {
+                seed = seed * 1103515245 + 12345;
+                bad[seed / 65536 % bad.size()] = char(seed >> 8);
+            }
+            const std::vector<uint8_t> exact(bad.begin(), bad.end());
+            OggReader o(exact.data(), exact.size());
+            while (o.next(&pk)) {
+                const std::vector<uint8_t> packet(pk.data.begin(), pk.data.end());
+                headers += parse_opus_header(packet.data(), packet.size(), &head);
+                opus_packet_samples(packet.data(), packet.size());
+            }
+            o.last_granule();
+            o.next_link();
         }
-        const uint8_t* d = reinterpret_cast<const uint8_t*>(bad.data());
-        OggReader o(d, bad.size());
-        OpusHeader head;
-        while (o.next(&pk)) {
-            parse_opus_header(pk.data.data(), pk.data.size(), &head);
-            opus_packet_samples(pk.data.data(), pk.data.size());
-        }
-        o.last_granule();
-    }
+    CHECK(headers > 10000); // the damage does not stop before the header
 
     // A video, and a sound that waits 5 s: two empty edits and the normal one.
     auto be = [](unsigned long long v, int n) {

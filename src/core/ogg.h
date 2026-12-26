@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-// Ogg pages and the header of Opus. The same code as in LightConvert.
+// Ogg pages and the header of Opus. The same code as in LightConvert, but for next_link.
 
 struct OggPacket {
     std::vector<uint8_t> data;
@@ -23,7 +23,7 @@ public:
     bool skip_to(int64_t granule, int64_t* start);
 
     int64_t last_granule() const; // of the whole stream; -1 if there is none
-    bool chained() const;         // another stream follows the first one
+    size_t next_link() const;     // where another stream starts after the first one; 0 if there is none
 
 private:
     struct Page {

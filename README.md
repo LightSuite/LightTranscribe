@@ -45,6 +45,8 @@ The exe is tiny because the engines are not inside. The first time it asks, and 
 | yt-dlp, latest | 24 MB | SHA-256 list of its release |
 | Deno, if it is not installed | 44 MB | SHA-256 in the code |
 
+These downloads can be cancelled at any moment, and go on from where they were the next time. A file that does not match its SHA-256 is discarded.
+
 When a download from a site fails and yt-dlp is more than a day old, it is updated and the download is tried again.
 
 ## Command line
@@ -72,7 +74,7 @@ One line of JSON for each video, also for what failed. If something is missing a
 - Live streams, DRM and Instagram profiles are not supported. A link with several videos gives only the first one, except lists and channels of YouTube.
 - Names, figures and technical words can be wrong. Check them before quoting. It does not tell who is speaking.
 - Where the same sentences repeat, a subtitle can join several of them and stay too long. The text is complete.
-- Files are opened with the codecs of Windows: MP4, MOV, MKV, WebM, MP3, M4A, WAV, FLAC and WMA. If a video has several sound tracks, the first one is used. OGG with Opus (voice messages of WhatsApp) and with Vorbis work too.
+- Files are opened with the codecs of Windows: MP4, MOV, MKV, WebM, MP3, M4A, WAV, FLAC and WMA. If a video has several sound tracks, the first one is used. OGG with Opus (voice messages of WhatsApp) and with Vorbis work too. Of several Vorbis recordings joined in one file only the first is transcribed, and it is told.
 - Transcribe only what you may use: the terms of each site and the rights of the author still apply.
 
 ## Privacy
@@ -81,6 +83,6 @@ The sound and the text never leave the PC. The network is used only to get the v
 
 ## Building
 
-`scripts\build.bat` with the C++ tools of Visual Studio: builds, runs the tests and checks the size. `scripts\end-to-end.ps1` transcribes a known text with the real engines.
+`scripts\build.bat` with the C++ tools of Visual Studio: builds, runs the tests and checks the size. The tests run a second time with AddressSanitizer if a Visual Studio of the PC has it. `scripts\end-to-end.ps1` transcribes a known text with the real engines.
 
 MIT License. whisper.cpp (MIT), yt-dlp (Unlicense), Deno (MIT), Whisper (MIT) and Silero VAD (MIT) are downloaded, never bundled.
