@@ -19,3 +19,15 @@ Rules:
 - What fails in a batch is told with its reason, and the others go on. Nothing is left out in silence.
 - The format of `transcripts.jsonl` is an interface: add fields, do not rename them. `transcribe_all` looks for `,"source":` in it.
 - Never commit, push, tag or publish unless the user asks.
+
+## Agent-driven Windows UI QA (elevated end-to-end, always)
+
+Follow the global canonical method (`Agent-driven Windows UI QA` in the
+user-level AGENTS.md) in every test situation: criteria before the run,
+negative controls, condition waits, validated `PrintWindow` captures,
+deterministic final-state asserts (transcript files, `transcripts.jsonl`
+interface fields, tool hashes/logs) to a numbered log, cleanup asserted. If
+a surface ever runs elevated, drive and capture it only from a
+same-integrity elevated helper (medium-integrity clicks on elevated windows
+are dropped by UIPI) and declare UAC approvals; record blocked steps as
+`BLOCKED`, never `PASS`.
