@@ -1,3 +1,4 @@
+#include "core/mp4.h"
 #include "core/ogg.h"
 #include "core/resample.h"
 #include "core/text.h"
@@ -147,6 +148,46 @@ int main()
         }
         o.last_granule();
     }
+
+    // A video, and a sound that waits 5 s: two empty edits and the normal one.
+    auto be = [](unsigned long long v, int n) {
+        std::string b;
+        while (n--)
+            b.push_back(char(v >> (8 * n)));
+        return b;
+    };
+    auto box = [&](const char* type, const std::string& in) { return be(in.size() + 8, 4) + type + in; };
+    auto movie = [&](int version, const std::string& sound_edits) {
+        const int n = version ? 8 : 4;
+        auto track = [&](const char* kind, const std::string& edits) {
+            return box("trak", box("edts", box("elst", be((unsigned long long)version << 24, 4) + be(3, 4) + edits)) +
+                                   box("mdia", box("hdlr", be(0, 8) + kind + be(0, 13))));
+        };
+        return box("mvhd", be((unsigned long long)version << 24, 4) + be(0, 2 * n) + be(1000, 4) + be(0, 80)) +
+               track("vide", be(9000, n) + be(~0ull, n) + be(65536, 4)) + track("soun", sound_edits);
+    };
+    auto delay = [](const std::string& m) { return mp4_sound_delay(reinterpret_cast<const uint8_t*>(m.data()), m.size()); };
+    for (int version : { 0, 1 }) {
+        const int n = version ? 8 : 4;
+        const std::string wait = be(2000, n) + be(~0ull, n) + be(65536, 4) + be(3000, n) + be(~0ull, n) + be(65536, 4);
+        const std::string normal = be(7000, n) + be(1024, n) + be(65536, 4);
+        CHECK(delay(movie(version, wait + normal)) == 5);
+        CHECK(delay(movie(version, normal)) == 0);
+        const std::string good = movie(version, wait + normal);
+        bool sane = true;
+        for (int k = 0; k < 20000; ++k) {
+            seed = seed * 1103515245 + 12345;
+            std::string bad = good.substr(0, seed / 65536 % (good.size() + 1));
+            for (int j = 0; j < 3 && !bad.empty(); ++j) {
+                seed = seed * 1103515245 + 12345;
+                bad[seed / 65536 % bad.size()] = char(seed >> 8);
+            }
+            const std::vector<uint8_t> exact(bad.begin(), bad.end());
+            sane = sane && mp4_sound_delay(exact.data(), exact.size()) >= 0;
+        }
+        CHECK(sane);
+    }
+    CHECK(delay("") == 0);
 
     for (int rate : { 8000, 16000, 22050, 24000, 44100, 48000, 96000 }) {
         auto v = tone(rate, 1000, 1024);

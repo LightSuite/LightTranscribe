@@ -19,6 +19,21 @@ static std::wstring quote(const std::wstring& a)
     return out + L"\"";
 }
 
+// The variables of this program, with the folder of temporary files changed.
+static std::wstring environment(const std::wstring& temp)
+{
+    std::wstring out;
+    wchar_t* all = GetEnvironmentStringsW();
+    for (const wchar_t* p = all; p && *p; p += wcslen(p) + 1) {
+        out += !_wcsnicmp(p, L"TEMP=", 5) ? L"TEMP=" + temp : !_wcsnicmp(p, L"TMP=", 4) ? L"TMP=" + temp : std::wstring(p);
+        out.push_back(L'\0');
+    }
+    if (all)
+        FreeEnvironmentStringsW(all);
+    out.push_back(L'\0');
+    return out;
+}
+
 RunResult run(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& cwd,
               const std::atomic<bool>& cancel, const std::function<void(const std::string&)>& line)
 {
@@ -26,6 +41,7 @@ RunResult run(const std::wstring& exe, const std::vector<std::wstring>& args, co
     std::wstring cmd = quote(exe);
     for (const std::wstring& a : args)
         cmd += L" " + quote(a);
+    std::wstring env = environment(cwd);
 
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE rd = nullptr, wr = nullptr;
@@ -54,7 +70,8 @@ RunResult run(const std::wstring& exe, const std::vector<std::wstring>& args, co
         if (UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, give, sizeof give,
                                       nullptr, nullptr))
             res.started = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, TRUE,
-                                         CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                         CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
+                                             EXTENDED_STARTUPINFO_PRESENT, &env[0],
                                          cwd.c_str(), &si.StartupInfo, &pi) != 0;
         DeleteProcThreadAttributeList(si.lpAttributeList);
     }

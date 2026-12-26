@@ -4,6 +4,7 @@ Native Windows program (C++17, Win32) that turns links and files into transcript
 
 - `src\core\` - no Windows calls, tested in `src\tests\tests.cpp`. `text.*`: links, names, SRT, paragraphs, Markdown, JSON, errors of yt-dlp. `resample.*`: any rate to 16 kHz.
 - `src\core\ogg.*` - pages of Ogg and header of Opus, the same as in LightConvert.
+- `src\core\mp4.*` - how late the sound of an MP4 starts, which Windows does not tell.
 - `src\platform\` - files, processes (job object, only two handles inherited), downloads (resume, SHA-256), sound (Media Foundation, no FFmpeg).
 - `src\job.*` - pinned tools, one video (`transcribe`) and batches (`transcribe_all`). Used by the window and by `--auto`.
 - `src\ui\window.cpp` - the window. The work runs in one thread and only posts messages.

@@ -80,12 +80,15 @@ void remove_tree(const std::wstring& dir)
             if (n == L"." || n == L"..")
                 continue;
             const std::wstring p = dir + L"\\" + n;
-            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                if (d.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                    SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
                 DeleteFileW(p.c_str());
-            else if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            } else if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                 RemoveDirectoryW(p.c_str());
-            else
+            } else {
                 remove_tree(p);
+            }
         } while (FindNextFileW(f, &d));
         FindClose(f);
     }

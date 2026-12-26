@@ -111,7 +111,14 @@ struct WorkDir {
         remove_tree(path);
         make_dirs(path);
     }
-    ~WorkDir() { remove_tree(path); }
+    ~WorkDir()
+    {
+        remove_tree(path);
+        for (int i = 0; i < 40 && dir_exists(path); ++i) { // what was just stopped may still have files open
+            Sleep(50);
+            remove_tree(path);
+        }
+    }
 };
 
 // What a copy of the program left when it was closed by force: its number is the start of the name.
@@ -163,6 +170,31 @@ std::wstring explain(const std::string& line)
     return line.empty() ? s : s + L"\n" + wide(line.substr(0, 400));
 }
 
+// Sites change often, and a new yt-dlp is the usual cure. At most once a day.
+bool renew_ytdlp(FetchError e, const std::atomic<bool>& cancel, const Status& status)
+{
+    std::wstring ignored;
+    return e != FetchError::Network && e != FetchError::Unavailable && e != FetchError::CookiesLocked &&
+           file_age_hours(ytdlp_path()) >= 24 && get_ytdlp(cancel, status, ignored);
+}
+
+bool add_session(const Options& o, const std::wstring& work, std::vector<std::wstring>& a, std::wstring& error)
+{
+    if (o.session == Session::Firefox)
+        a.insert(a.end(), { L"--cookies-from-browser", L"firefox" });
+    if (o.session == Session::File) {
+        // yt-dlp writes the cookies back when it ends: give it a copy, that can be written.
+        const std::wstring copy = work + L"\\session.txt";
+        if (!CopyFileW(o.cookies.c_str(), copy.c_str(), TRUE)) {
+            error = tr(L"No se pudo leer el archivo de cookies.", L"The cookies file could not be read.");
+            return false;
+        }
+        SetFileAttributesW(copy.c_str(), FILE_ATTRIBUTE_NORMAL);
+        a.insert(a.end(), { L"--cookies", copy });
+    }
+    return true;
+}
+
 bool fetch(const std::string& url, const Options& o, const std::wstring& work, std::wstring& file, Result& res,
            const std::atomic<bool>& cancel, const Status& status)
 {
@@ -179,17 +211,8 @@ bool fetch(const std::string& url, const Options& o, const std::wstring& work, s
     const std::wstring deno = deno_path();
     if (!deno.empty())
         a.insert(a.end(), { L"--js-runtimes", L"deno:" + deno });
-    if (o.session == Session::Firefox)
-        a.insert(a.end(), { L"--cookies-from-browser", L"firefox" });
-    if (o.session == Session::File) {
-        // yt-dlp writes the cookies back when it ends: give it a copy.
-        const std::wstring copy = work + L"\\session.txt";
-        if (!CopyFileW(o.cookies.c_str(), copy.c_str(), TRUE)) {
-            res.error = tr(L"No se pudo leer el archivo de cookies.", L"The cookies file could not be read.");
-            return false;
-        }
-        a.insert(a.end(), { L"--cookies", copy });
-    }
+    if (!add_session(o, work, a, res.error))
+        return false;
     a.insert(a.end(), { L"--", wide(url) }); // nothing after "--" is an option
 
     std::string log;
@@ -228,10 +251,7 @@ bool fetch(const std::string& url, const Options& o, const std::wstring& work, s
         res.error = r.started ? explain(line) : tr(L"No se pudo iniciar yt-dlp.", L"yt-dlp could not be started.");
         const FetchError e = classify_fetch_error(line);
         res.needs_session = e == FetchError::NeedsSession;
-        // Sites change often, and a new yt-dlp is the usual cure. At most once a day.
-        std::wstring ignored;
-        if (attempt || e == FetchError::Network || e == FetchError::Unavailable || e == FetchError::CookiesLocked || file_age_hours(ytdlp_path()) < 24 ||
-            !get_ytdlp(cancel, status, ignored))
+        if (attempt || !renew_ytdlp(e, cancel, status))
             break;
     }
     if (cancel)
@@ -263,21 +283,28 @@ bool expand(const std::string& input, const Options& o, std::vector<std::string>
             const Status& status, std::wstring& error)
 {
     if (is_collection_url(input)) {
-        status(tr(L"Leyendo la lista de videos", L"Reading the list of videos"), -1);
+        const WorkDir work;
         std::vector<std::wstring> a = { L"--ignore-config", L"--no-plugin-dirs", L"--flat-playlist", L"--color", L"never",
                                         L"--no-cache-dir", L"--socket-timeout", L"30", L"--print", L"LTU %(url)j" };
-        if (o.session == Session::Firefox)
-            a.insert(a.end(), { L"--cookies-from-browser", L"firefox" });
+        if (!add_session(o, work.path, a, error))
+            return false;
         a.insert(a.end(), { L"--", wide(input) });
         const size_t before = out.size();
-        const RunResult r = run(ytdlp_path(), a, data_dir(), cancel, [&](const std::string& l) {
-            std::string u;
-            if (l.compare(0, 4, "LTU ") == 0 && json_unquote(l.substr(4), u) && is_web_url(u) && !is_collection_url(u))
-                out.push_back(u);
-        });
-        if (out.size() == before) {
-            error = explain(last_error_line(r.output));
+        for (int attempt = 0; attempt < 2 && !cancel; ++attempt) {
+            status(tr(L"Leyendo la lista de videos", L"Reading the list of videos"), -1);
+            const RunResult r = run(ytdlp_path(), a, work.path, cancel, [&](const std::string& l) {
+                std::string u;
+                if (l.compare(0, 4, "LTU ") == 0 && json_unquote(l.substr(4), u) && is_web_url(u) && !is_collection_url(u))
+                    out.push_back(u);
+            });
+            if (cancel || out.size() > before)
+                break;
+            const std::string line = last_error_line(r.output);
+            if (!attempt && renew_ytdlp(classify_fetch_error(line), cancel, status))
+                continue;
+            error = explain(line);
             save_log(r.output);
+            break;
         }
         return out.size() > before;
     }

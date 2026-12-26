@@ -1,5 +1,6 @@
 #include "platform/win.h"
 
+#include "core/mp4.h"
 #include "core/ogg.h"
 #include "core/resample.h"
 
@@ -9,6 +10,8 @@
 #include <mfreadwrite.h>
 #include <mftransform.h>
 #include <propvarutil.h>
+
+#include <algorithm>
 
 namespace {
 template <class T> struct Com {
@@ -251,6 +254,64 @@ bool decode_opus(const std::string& file, HANDLE f, double& seconds, const std::
 
 // ---- Everything else ----
 
+double mp4_delay(const std::wstring& in)
+{
+    HANDLE f = CreateFileW(in.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    double delay = 0;
+    LARGE_INTEGER at{};
+    for (int i = 0; i < 1000; ++i) {
+        uint8_t h[16] = {};
+        DWORD n = 0;
+        if (!SetFilePointerEx(f, at, nullptr, FILE_BEGIN) || !ReadFile(f, h, sizeof h, &n, nullptr) || n < sizeof h)
+            break;
+        unsigned long long size = 0;
+        const bool big = !h[0] && !h[1] && !h[2] && h[3] == 1;
+        for (int k = big ? 8 : 0; k < (big ? 16 : 4); ++k)
+            size = size << 8 | h[k];
+        const unsigned head = big ? 16 : 8;
+        if (size < head || size > (1ull << 62) - (unsigned long long)at.QuadPart)
+            break;
+        if (!memcmp(h + 4, "moov", 4)) {
+            if (size > (64u << 20))
+                break;
+            std::vector<uint8_t> moov(size_t(size) - head);
+            at.QuadPart += head;
+            if (SetFilePointerEx(f, at, nullptr, FILE_BEGIN) && ReadFile(f, moov.data(), DWORD(moov.size()), &n, nullptr))
+                delay = mp4_sound_delay(moov.data(), n);
+            break;
+        }
+        at.QuadPart += (long long)size;
+    }
+    CloseHandle(f);
+    return delay;
+}
+
+// Time of the first picture, in seconds. False if there is none.
+bool first_picture(const std::wstring& in, double& at)
+{
+    const DWORD video = DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    Com<IMFSourceReader> r;
+    if (FAILED(MFCreateSourceReaderFromURL(in.c_str(), nullptr, &r.p)))
+        return false;
+    r->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    if (FAILED(r->SetStreamSelection(video, TRUE)))
+        return false;
+    for (int i = 0; i < 100; ++i) {
+        Com<IMFSample> s;
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        if (FAILED(r->ReadSample(video, 0, nullptr, &flags, &time, &s.p)) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+            return false;
+        if (s.p) {
+            at = double(time) / 1e7;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool decode(const std::wstring& in, HANDLE f, double& seconds, const std::atomic<bool>& cancel,
             const Progress& progress, std::wstring& error)
 {
@@ -278,6 +339,8 @@ bool decode(const std::wstring& in, HANDLE f, double& seconds, const std::atomic
         duration = double(v.uhVal.QuadPart) / 1e7;
     PropVariantClear(&v);
     int last = -1;
+    bool started = false;
+    double zero = 0, given = 0; // where the video starts in the times of the sound, and the seconds already written
     for (;;) {
         if (cancel) {
             error = cancelled();
@@ -295,12 +358,32 @@ bool decode(const std::wstring& in, HANDLE f, double& seconds, const std::atomic
             (!read_format(r.p, rate, channels) || !wav.format(int(rate), channels)))
             return false;
         if (s.p) {
+            const double start = double(time) / 1e7;
+            if (!started) {
+                double picture = 0;
+                zero = (first_picture(in, picture) ? std::min(picture, start) : start) - mp4_delay(in);
+                started = true;
+            }
+            bool ok = true;
+            // Sound that starts late or has a hole: without silence the subtitles would go ahead of the video.
+            if (start - zero - given > 0.3 && start - zero < duration) {
+                const std::vector<float> quiet(size_t(rate) * channels);
+                while (ok && !cancel) {
+                    const size_t n = std::min(size_t(rate), size_t(std::max(0.0, start - zero - given) * rate));
+                    if (!n)
+                        break;
+                    ok = wav.add(quiet.data(), n);
+                    given += double(n) / rate;
+                }
+            }
             Com<IMFMediaBuffer> b;
             BYTE* p = nullptr;
             DWORD len = 0;
             if (FAILED(s->ConvertToContiguousBuffer(&b.p)) || FAILED(b->Lock(&p, nullptr, &len)))
                 return false;
-            const bool ok = wav.add(reinterpret_cast<const float*>(p), len / 4 / channels);
+            const size_t frames = len / 4 / channels;
+            ok = ok && wav.add(reinterpret_cast<const float*>(p), frames);
+            given += double(frames) / rate;
             b->Unlock();
             if (!ok) {
                 error = tr(L"No se pudo escribir el audio temporal.", L"Could not write the temporary audio.");

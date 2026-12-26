@@ -39,6 +39,7 @@ struct RunResult {
     std::string output; // the last 64 KB
 };
 // Runs without a window. The process and its children end if the program closes or `cancel` is set.
+// Its temporary files go to `cwd`: yt-dlp leaves 29 MB there when it is stopped.
 RunResult run(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& cwd,
               const std::atomic<bool>& cancel, const std::function<void(const std::string&)>& line);
 

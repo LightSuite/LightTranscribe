@@ -16,12 +16,12 @@ cd /d "%ROOT%"
 if not exist build\obj mkdir build\obj
 if not exist build\test mkdir build\test
 set "COMMON=/nologo /MP /std:c++17 /utf-8 /W4 /WX /EHsc /MT /Isrc /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /D_CRT_SECURE_NO_WARNINGS"
-set "CORE=src\core\text.cpp src\core\resample.cpp src\core\ogg.cpp"
+set "CORE=src\core\text.cpp src\core\resample.cpp src\core\ogg.cpp src\core\mp4.cpp"
 cl %COMMON% /O2 %CORE% src\tests\tests.cpp /Fo:build\test\ /Fe:build\test\tests.exe || exit /b 1
 build\test\tests.exe || exit /b 1
 rc /nologo /fo build\obj\app.res resources\app.rc || exit /b 1
 cl %COMMON% /O2 /c src\core\resample.cpp /GL /Gy /guard:cf /Fo:build\obj\ || exit /b 1
-cl %COMMON% /O1 /c /GL /Gy /guard:cf src\core\text.cpp src\core\ogg.cpp src\platform\files.cpp src\platform\process.cpp src\platform\download.cpp src\platform\audio.cpp src\job.cpp src\ui\window.cpp src\main.cpp /Fo:build\obj\ || exit /b 1
+cl %COMMON% /O1 /c /GL /Gy /guard:cf src\core\text.cpp src\core\ogg.cpp src\core\mp4.cpp src\platform\files.cpp src\platform\process.cpp src\platform\download.cpp src\platform\audio.cpp src\job.cpp src\ui\window.cpp src\main.cpp /Fo:build\obj\ || exit /b 1
 link /nologo /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /SUBSYSTEM:WINDOWS /NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib /OUT:build\LightTranscribe.exe build\obj\*.obj build\obj\app.res kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib comctl32.lib comdlg32.lib winhttp.lib bcrypt.lib mfplat.lib mfreadwrite.lib mfuuid.lib propsys.lib || exit /b 1
 for %%F in (build\LightTranscribe.exe) do set "SIZE=%%~zF"
 echo LightTranscribe.exe: %SIZE% bytes
